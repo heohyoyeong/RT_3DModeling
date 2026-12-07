@@ -1,0 +1,7 @@
+/.venv/
+/.idea/
+/input/
+/output/
+/src.zip
+__pycache__/
+*.py[cod]

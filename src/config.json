@@ -1,0 +1,81 @@
+{
+  "input_video": "../input/Chair.mp4",
+  "output_dir": "../output/Chair",
+  "run_stages": {
+    "segmentation": false,
+    "camera_registration": false,
+    "pointcloud": true,
+    "mesh": false
+  },
+  "segmentation": {
+    "selection_mode": "full_scene",
+    "auto_tracking": true,
+    "review_frames": [
+      600,
+      624
+    ],
+    "model_id": "facebook/sam2.1-hiera-small",
+    "max_side": 960,
+    "prompt_frame_ratios": [
+      0.0,
+      0.25,
+      0.5,
+      0.75
+    ],
+    "force_reselect": true,
+    "reuse_masks": false
+  },
+  "registration": {
+    "backend": "video_sfm",
+    "anchor_step": 12,
+    "max_side": 800,
+    "neighbor_anchors": 4,
+    "cross_view_min_points": 10,
+    "cross_view_min_inside_fraction": 0.5
+  },
+  "viewer": {
+    "file": "",
+    "point_size": 2.5,
+    "show_coordinate_frame": false,
+    "show_wireframe": false,
+    "background_color": [
+      0.1,
+      0.11,
+      0.13
+    ],
+    "width": 1400,
+    "height": 850
+  },
+  "pointcloud": {
+    "method": "GoMVS-3ff3c51-TNT-OmnidataV2",
+    "stage_confidence_thresholds": [
+      0.3,
+      0.3,
+      0.3
+    ],
+    "max_image_size": 512,
+    "source_views": 4,
+    "gpu_index": 0,
+    "validation_stride": 17,
+    "sam2_fusion": {
+      "enabled": true,
+      "depth_margin": 0.05,
+      "support_tolerance": 0.02,
+      "interior_depth_spread": 0.04,
+      "min_angle_deg": 15,
+      "min_negative_views": 2,
+      "max_validation_views": 24,
+      "min_retained_fraction": 0.55,
+      "target_track_ids": [],
+      "min_interior_samples": 5,
+      "retention_policy": "apply",
+      "region_strict": true,
+      "region_margin_px": 2,
+      "region_min_conflicts": 2,
+      "region_min_independent_views": 2
+    }
+  },
+  "mesh": {
+    "depth": 9
+  }
+}
