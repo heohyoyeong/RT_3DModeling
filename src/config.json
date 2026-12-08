@@ -1,9 +1,9 @@
 {
-  "input_video": "../input/Chair.mp4",
-  "output_dir": "../output/Chair",
+  "input_video": "../input/complex.mp4",
+  "output_dir": "../output/complex",
   "run_stages": {
-    "segmentation": false,
-    "camera_registration": false,
+    "segmentation": true,
+    "camera_registration": true,
     "pointcloud": true,
     "mesh": false
   },

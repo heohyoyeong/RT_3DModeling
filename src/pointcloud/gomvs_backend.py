@@ -448,6 +448,40 @@ def registered_views(graph, K, shape, load, size):
     return images, masks, intrinsics, originals
 
 
+def verification_photos(graph, poses, K, shape, load, size, opts):
+    """Read registered photographs without running depth inference for these views."""
+    from functools import lru_cache
+    from tracked_regions import registered_mask
+
+    if not opts.get("tracking_run") or not (opts.get("sam2_fusion") or {}).get("enabled", True):
+        return None
+    with np.load(opts["tracking_registration"]) as reg:
+        distortion = reg["distortion"]
+    other = sorted(poses.keys() - graph.keys())
+    held = set(other[::opts["validation_stride"]])
+
+    @lru_cache(maxsize=8)
+    def registered_photo(frame):
+        images, masks, cameras, _ = registered_views([frame], K, shape, load, size)
+        camera = cameras[frame]
+        ids, regions, core = registered_mask(opts["tracking_run"], frame, camera, size[::-1],
+                                             K, distortion, shape)
+        core[~masks[frame]] = -1
+        photo = cv2.cvtColor(images[frame], cv2.COLOR_RGB2GRAY), core, camera, None
+        return photo, dict(zip(ids,np.packbits(regions,axis=2)))
+
+    def get(frame):
+        return registered_photo(frame)[0]
+
+    def membership(frame, label):
+        packed = registered_photo(frame)[1].get(label)
+        if packed is None:
+            return None
+        return np.unpackbits(packed, axis=1, count=size[0])
+
+    return sorted(poses.keys() - held), get, membership
+
+
 @torch.inference_mode()
 def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     sys.path.insert(0, str(ROOT / "GoMVS"))
@@ -533,7 +567,8 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
         edges, region_paths = confirmed_boundaries(images,depths,final_stage,objects,poses,intrinsics,opts,cache)
     return fuse(depths, reference_masks, final_stage, images, poses, intrinsics, originals, K, cache, cache,
                 opts.get("verify_fused_rescue", False), graph, edges, region_paths, objects,
-                tracked=opts.get("tracking_run") is not None, sam2_opts=opts.get("sam2_fusion"))
+                tracked=opts.get("tracking_run") is not None, sam2_opts=opts.get("sam2_fusion"),
+                verification=verification_photos(graph, poses, K, shape, load, size, opts))
 
 
 def fuse_cached(graph, poses, K, shape, load, opts, source, cache, objects):
@@ -559,7 +594,8 @@ def fuse_cached(graph, poses, K, shape, load, opts, source, cache, objects):
         edges, region_paths = confirmed_boundaries(images,depths,final_stage,objects,poses,intrinsics,opts,cache)
     return fuse(depths, reference_masks, final_stage, images, poses, intrinsics, originals, K, source, cache,
                 opts.get("verify_fused_rescue", False), graph, edges, region_paths, objects,
-                tracked=opts.get("tracking_run") is not None, sam2_opts=opts.get("sam2_fusion"))
+                tracked=opts.get("tracking_run") is not None, sam2_opts=opts.get("sam2_fusion"),
+                verification=verification_photos(graph, poses, K, shape, load, size, opts))
 
 
 def reconstruct(graph, objects, poses, K, shape, load, opts, cache):
@@ -703,13 +739,15 @@ def free_space_conflicts(i, points, intervals, depths, final_stage, raster, pose
 
 
 def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, originals, K, source, cache,
-         verify_fused_rescue=False, graph=None, edges=None, region_paths=None, objects=None, tracked=False, sam2_opts=None):
+         verify_fused_rescue=False, graph=None, edges=None, region_paths=None, objects=None, tracked=False,
+         sam2_opts=None, verification=None):
     inverse = {i:np.linalg.inv(k) for i,k in intrinsics.items()}
     xyz, colors, normals = [], [], []
     raster, rescued, positions_by_view, normals_by_view = {}, {}, {}, {}
     boundary_positions = {}
     sam2_cfg = None
     track_masks = {}
+    transfers = {}
     fusion_stats = {}
     gate_xyz, gate_rgb = [], []
     if tracked and region_paths is not None:
@@ -718,6 +756,10 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
         if cfg["enabled"]:
             sam2_cfg = cfg
             track_masks = {i: TrackMasks(region_paths[i]) for i in depths}
+            from tracked_depth import refine_depths
+            transfers = refine_depths(depths, reference_masks, final_stage, track_masks,
+                                      objects, intrinsics, poses, images, source, cache, planar_depth_intervals,
+                                      verification)
             print("[SAM2 융합] 추적 ID와 깊이 근거를 실제 융합에 적용", flush=True)
     if edges is not None:
         from multiview_boundaries import crosses_boundary
@@ -743,7 +785,8 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
     interiors = {i:cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 5) > 2
                  for i, mask in originals.items()}
     for index, (i, depth) in enumerate(depths.items(), 1):
-        y,x = np.nonzero(final_stage[i] | reference_masks[i])
+        transferred = transfers[i][0] if transfers else np.zeros(depth.shape, bool)
+        y,x = np.nonzero(final_stage[i] | reference_masks[i] | transferred)
         if not len(x):
             write_image(cache/f"{i:06d}_fused.png", np.zeros(depth.shape, np.uint8))
             write_image(cache/f"{i:06d}_recovered.png", np.zeros(depth.shape, np.uint8))
@@ -770,13 +813,16 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
         P = poses[i]
         pixels = np.column_stack((x,y,np.ones_like(x)))
         world = ((pixels @ inverse[i].T)*z[:,None]-P[:,3]) @ P[:,:3]
-        rescue = ~reference_masks[i][y,x]
+        verified_far = transferred[y,x]
+        rescue = ~reference_masks[i][y,x] & ~verified_far
         ref_fg, _ = silhouette_evidence(world, P, K, originals[i], interiors[i])
         eligible = rescue & ref_fg
         independent = np.zeros(len(z), bool)
         witnesses = []
         ray = centers[i]-world
         n = normal_maps[i][:,y,x].T @ P[:,:3]
+        if transfers:
+            n[verified_far] = transfers[i][1]
         n[(ray*n).sum(1)<0] *= -1
         count = np.zeros(len(z),np.int32)
         position_sum = world.copy()
@@ -862,11 +908,14 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
             # Unknown reference pixels remain a separate diagnostic population.
             region_ok = (ref_labels<0) | (region_count>=sam2_cfg['region_min_independent_views'])
             old_gate = baseline_wide & (baseline_count>=2) & ~rescue & np.isfinite(n).all(1) & (np.linalg.norm(n,axis=1)>0.5)
-            gate_drop = old_gate & ~(keep & region_ok)
+            gate_drop = old_gate & ~verified_far & ~(keep & region_ok)
             gate_xyz.append(world[gate_drop])
             gate_rgb.append(images[i][y[gate_drop],x[gate_drop]]/255.)
             fusion_stats[i]['region_gate_rejected'] = int(gate_drop.sum())
             keep &= region_ok
+        # A transferred surface has separate photographic witnesses at its fixed Z.
+        # Network confidence belongs to the original Z and cannot score this sample.
+        keep |= verified_far
         recovered = keep & rescue
         recovery_image = np.zeros(depth.shape, np.uint8)
         recovery_image[y[recovered],x[recovered]] = 255
@@ -877,12 +926,13 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
         print(f"[다방향 융합] {index}/{len(depths)} frame {i}: {keep.sum():,}점", flush=True)
         positions = position_sum[keep]/(count[keep,None]+1)
         positions[rescue[keep]] = world[recovered]  # Keep the exact mask-verified position.
+        positions[verified_far[keep]] = world[verified_far]
         if sam2_cfg is not None and sam2_cfg['region_strict']:
             positions[ref_labels[keep]<0] = world[keep & (ref_labels<0)]
         if edges is not None:
             # Keep the original geometric support tests. Only change the average of
             # already accepted positions, after the baseline recovery check.
-            change = keep & ~rescue & (excluded_count>0)
+            change = keep & ~rescue & ~verified_far & (excluded_count>0)
             if sam2_cfg is not None and sam2_cfg['region_strict']:
                 change &= ref_labels>=0
             corrected = (position_sum[change]-excluded_sum[change]) / (
@@ -898,12 +948,15 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
             positions_by_view[i], normals_by_view[i] = positions, normals[-1]
     if verify_fused_rescue:
         intervals = None if tracked else surface_intervals({i: depths[i] for i in raster}, final_stage)
+        witness_raster = raster
+        if transfers:
+            witness_raster = {i:np.where(transfers[i][0], -1, lookup) for i,lookup in raster.items()}
         # The witness maps stay frozen: later frames see the very same first pass.
         for index, (i, lookup) in enumerate(raster.items()):
             candidate = rescued[i]
             retain = ~candidate
             retain[candidate] = fused_witnesses(i, xyz[index][candidate], normals[index][candidate],
-                                                raster, positions_by_view, normals_by_view,
+                                                witness_raster, positions_by_view, normals_by_view,
                                                 poses, intrinsics, centers)
             survivors = np.flatnonzero(candidate & retain)
             # With tracked masks, defer free-space deletions to photo-verified witnesses.
@@ -929,7 +982,7 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
         if graph is not None:
             from visibility_pruning import prune
             frame_ids = list(raster)
-            del positions_by_view, normals_by_view, raster, rescued, intervals
+            del positions_by_view, normals_by_view, raster, witness_raster, rescued, intervals
             prune(xyz, colors, normals, depths, reference_masks, images, poses, intrinsics,
                   frame_ids, graph, cache, edges, region_paths, objects, tracked=tracked)
             if sam2_cfg is not None:

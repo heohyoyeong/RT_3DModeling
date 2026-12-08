@@ -41,32 +41,39 @@ def interior_ids(masks, ids, shape):
     return owner
 
 
+def registered_mask(run, frame, camera, shape, K, dist, reg_shape):
+    h, w = shape
+    reg_h, reg_w = reg_shape
+    source = run / "masks" / f"{frame:06d}.npz"
+    with np.load(source, allow_pickle=False) as data:
+        raw_h, raw_w = map(int, data["shape"])
+        ids, packed = data["ids"], data["masks"]
+    if (min(raw_h, raw_w) < 1 or packed.shape != (len(ids), raw_h, (raw_w + 7)//8)
+            or ids.ndim != 1 or ids.dtype.kind not in "iu" or np.any(ids < 0)
+            or len(np.unique(ids)) != len(ids)):
+        raise ValueError(f"SAM2 추적 마스크 형식 오류: {source}")
+    # K maps the resized distorted input; camera includes the GoMVS crop and scale.
+    mx, my = cv2.initUndistortRectifyMap(K, dist, None, camera, (w, h), cv2.CV_32FC1)
+    mx = (mx + .5) * (raw_w / reg_w) - .5
+    my = (my + .5) * (raw_h / reg_h) - .5
+    masks = np.empty((len(ids), h, w), np.uint8)
+    for row, bits in enumerate(packed):
+        raw = np.unpackbits(bits, axis=1, count=raw_w)
+        masks[row] = cv2.remap(raw, mx, my, cv2.INTER_NEAREST,
+                               borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return ids, masks, interior_ids(masks, ids, shape)
+
+
 def registered_regions(run, registration, cameras, depths, folder):
     folder.mkdir(exist_ok=True)
     with np.load(registration) as reg:
         K, dist = reg["K"], reg["distortion"]
-        reg_h, reg_w = map(int, reg["image_hw"])
+        reg_shape = tuple(map(int, reg["image_hw"]))
     paths = {}
     for frame, camera in cameras.items():
-        h, w = depths[frame].shape
-        source = run / "masks" / f"{frame:06d}.npz"
-        with np.load(source, allow_pickle=False) as data:
-            raw_h, raw_w = map(int, data["shape"])
-            ids, packed = data["ids"], data["masks"]
-        if (min(raw_h, raw_w) < 1 or packed.shape != (len(ids), raw_h, (raw_w + 7)//8)
-                or ids.ndim != 1 or ids.dtype.kind not in "iu" or np.any(ids < 0)
-                or len(np.unique(ids)) != len(ids)):
-            raise ValueError(f"SAM2 추적 마스크 형식 오류: {source}")
-        # K maps the resized distorted input; camera includes the GoMVS crop and scale.
-        mx, my = cv2.initUndistortRectifyMap(K, dist, None, camera, (w, h), cv2.CV_32FC1)
-        mx = (mx + .5) * (raw_w / reg_w) - .5
-        my = (my + .5) * (raw_h / reg_h) - .5
-        masks = np.empty((len(ids), h, w), np.uint8)
-        for row, bits in enumerate(packed):
-            raw = np.unpackbits(bits, axis=1, count=raw_w)
-            masks[row] = cv2.remap(raw, mx, my, cv2.INTER_NEAREST,
-                                   borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        paths[frame] = folder / source.name
+        shape = depths[frame].shape
+        ids, masks, core = registered_mask(run, frame, camera, shape, K, dist, reg_shape)
+        paths[frame] = folder / f"{frame:06d}.npz"
         np.savez_compressed(paths[frame], ids=ids, masks=np.packbits(masks, axis=2),
-                            core_ids=interior_ids(masks, ids, (h, w)), shape=[h, w])
+                            core_ids=core, shape=shape)
     return paths
