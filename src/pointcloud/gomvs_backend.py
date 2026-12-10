@@ -989,8 +989,12 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
                 from sam2_fusion import filter_fused
                 audit = cache/'sam2_fusion'
                 write_candidates(audit/'region_gate_rejected.ply',gate_xyz,gate_rgb)
-                filter_fused(xyz, colors, normals, depths, reference_masks, final_stage, poses, intrinsics,
-                             frame_ids, track_masks, cache, sam2_cfg, fusion_stats, graph)
+                surfaces = filter_fused(xyz, colors, normals, depths, reference_masks, final_stage,
+                                        poses, intrinsics, frame_ids, track_masks, cache, sam2_cfg,
+                                        fusion_stats, graph)
+                from supported_patch import recover_supported_patches
+                recover_supported_patches(xyz, colors, normals, depths, poses, intrinsics, frame_ids,
+                                          track_masks, source, cache, images, transfers, surfaces, sam2_cfg)
                 export_regions(cache,frame_ids,xyz,track_masks)
     if not xyz or not any(len(p) for p in xyz):
         raise ValueError("GoMVS: no masked surface passed multi-direction depth verification")

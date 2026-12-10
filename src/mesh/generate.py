@@ -1,4 +1,4 @@
-"""Screened Poisson reconstruction and same-camera silhouette comparisons."""
+"""Mesh the saved multiview point observations and compare in registered cameras."""
 import csv
 import json
 import sys
@@ -8,11 +8,15 @@ from pathlib import Path
 import cv2
 import numpy as np
 import open3d as o3d
-from scipy.spatial import cKDTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.data_io import input_signature, load_context, settings, sha256
+from depth_surface import build_mesh
+from observed_surface import build_mesh as observed_mesh, join_surface
 from texture import save_textured_mesh
+
+BASE_METHOD = "OpenCV multibaseline stereo + Open3D scalable TSDF v1"
+METHOD = BASE_METHOD + " + multiview gap repair v1"
 
 
 def cloud_view(xyz, colors, pose, K, shape):
@@ -31,7 +35,9 @@ def cloud_view(xyz, colors, pose, K, shape):
     occupied = np.zeros(shape, bool)
     rendered[y[visible], x[visible]] = colors[ids[visible]]
     occupied[y[visible], x[visible]] = True
-    return rendered, occupied
+    depth = np.full(shape, np.nan, np.float32)
+    depth[y[visible], x[visible]] = camera[ids[visible], 2]
+    return rendered, occupied, depth
 
 
 def panel(image, mask, label):
@@ -55,7 +61,9 @@ def compare(folder, mesh, cloud, indices, poses, K, shape, load):
     with (folder / "metrics.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream)
         writer.writerow(["frame", "mask_px", "cloud_inside_px", "cloud_outside_px",
-                         "mesh_inside_px", "mesh_outside_px", "mesh_missing_px", "mesh_iou"])
+                         "mesh_inside_px", "mesh_outside_px", "mesh_missing_px", "mesh_iou",
+                         "cloud_depth_match_2pct_px", "mesh_front_of_cloud_2pct_px",
+                         "mesh_behind_cloud_2pct_px", "cloud_without_mesh_px"])
         for i in indices:
             rgb, mask = load(i)
             pose = poses[i]
@@ -63,24 +71,29 @@ def compare(folder, mesh, cloud, indices, poses, K, shape, load):
             origin = np.broadcast_to(-rot.T @ pose[:, 3], directions.shape)
             rays = np.concatenate((origin, directions @ rot), axis=-1).astype(np.float32)
             hits = scene.cast_rays(o3d.core.Tensor(rays))
-            visible = np.isfinite(hits["t_hit"].numpy())
+            mesh_z = hits["t_hit"].numpy()
+            visible = np.isfinite(mesh_z)
             mesh_rgb = np.zeros_like(rgb)
             if visible.any():
                 tris = faces[hits["primitive_ids"].numpy()[visible]]
                 uv = hits["primitive_uvs"].numpy()[visible]
                 weights = np.column_stack((1 - uv.sum(axis=1), uv))
                 mesh_rgb[visible] = np.clip((weights[:, :, None] * colors[tris]).sum(axis=1)*255, 0, 255)
-            points_rgb, occupied = cloud_view(xyz, cloud_rgb, pose, K, shape)
+            points_rgb, occupied, point_z = cloud_view(xyz, cloud_rgb, pose, K, shape)
             comparison = np.hstack([panel(rgb, mask, f"{i:06d}  RGB + mask"),
                                     panel(points_rgb, mask, "RGB points"),
-                                    panel(mesh_rgb, mask, "Poisson mesh")])
+                                    panel(mesh_rgb, mask, "Multiview mesh")])
             path = folder / f"{i:06d}.png"
             if not cv2.imwrite(str(path), comparison):
                 raise OSError(path)
             intersection = np.count_nonzero(visible & mask)
             writer.writerow([i, mask.sum(), (occupied & mask).sum(), (occupied & ~mask).sum(),
                              intersection, (visible & ~mask).sum(), (mask & ~visible).sum(),
-                             intersection/max(1, (visible | mask).sum())])
+                             intersection/max(1, (visible | mask).sum()),
+                             np.count_nonzero(occupied & visible & (np.abs(mesh_z-point_z) <= .02*point_z)),
+                             np.count_nonzero(occupied & visible & (mesh_z < .98*point_z)),
+                             np.count_nonzero(occupied & visible & (mesh_z > 1.02*point_z)),
+                             np.count_nonzero(occupied & ~visible)])
 
 
 def separated_views(poses, center, excluded):
@@ -102,98 +115,68 @@ def separated_views(poses, center, excluded):
     return selected
 
 
-def trim_unsupported_faces(mesh, cloud, poses, K, dist, shape, mask_at, excluded):
-    xyz = np.asarray(cloud.points)
-    tree = cKDTree(xyz)
-    # The sixth neighbour measures sampling density in local world units.
-    spacing = tree.query(xyz, k=[7])[0][:, 0]
-    typical = spacing[np.isfinite(spacing) & (spacing > 0)]
-    if not len(typical):
-        raise ValueError("Insufficient distinct samples for mesh support.")
-    radius = 2 * np.clip(spacing, np.percentile(typical, 10), np.percentile(typical, 95))
-    vertices = np.asarray(mesh.vertices)
-    faces = np.asarray(mesh.triangles)
-    centers = vertices[faces].mean(axis=1)
-    distance, closest = tree.query(centers)
-    weak = np.flatnonzero(distance > radius[closest])
-    samples = centers[weak]
-    outside = np.zeros(len(weak), dtype=np.int32)
-    observed = np.zeros_like(outside)
-    views = separated_views(poses, np.median(xyz, axis=0), excluded)
-    h, w = shape
-    mx, my = cv2.initUndistortRectifyMap(K, dist, None, K, (w, h), cv2.CV_32FC1)
-    valid_pixel = (mx >= 0) & (mx < w - 1) & (my >= 0) & (my < h - 1)
-    # Ignore small contour discrepancies and the artificial black rectification border.
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    for i in views:
-        mask = mask_at(i)
-        if not mask.any():
-            continue
-        foreground = cv2.dilate(mask, kernel)
-        camera = samples @ poses[i][:, :3].T + poses[i][:, 3]
-        front = np.flatnonzero(camera[:, 2] > 0)
-        uvz = camera[front] @ K.T
-        uv = np.rint(uvz[:, :2] / uvz[:, 2:3])
-        inside = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
-        x, y = uv[inside].astype(int).T
-        valid = valid_pixel[y, x]
-        rows = front[inside][valid]
-        observed[rows] += 1
-        outside[rows] += foreground[y[valid], x[valid]] == 0
-    # Many foreground projections can occur through occlusion. Repeated clear
-    # background still rules out occupancy, even when some views overlap the object.
-    rejected = weak[(outside >= 3) & (outside * 4 >= observed)]
-    stats = dict(input_triangles=len(faces), weak_support_triangles=len(weak),
-                 removed_triangles=len(rejected), mask_frames=views)
-    mesh.remove_triangles_by_index(rejected.tolist())
-    mesh.remove_unreferenced_vertices()
-    if not mesh.has_triangles():
-        raise ValueError("No triangles survived multi-view support trimming.")
-    mesh.compute_vertex_normals()
-    return stats
-
-
 def main():
     cfg, output = settings()
-    frames, masks, key, reg, poses, K, dist, shape, _, mask_at, load = load_context(output)
+    frames, masks, key, reg, poses, K, _, shape, _, _, load = load_context(output)
     folder = output / "pointcloud"
-    record = json.loads((folder / "depth_cache" / "manifest.json").read_text(encoding="utf-8"))
+    cache = folder / "depth_cache"
+    record = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
     cloud_path = folder / "object_points.ply"
     signature = input_signature(frames, masks, key, reg, shape, cfg)
-    if record["input_signature"] != signature or record["pointcloud_sha256"] != sha256(cloud_path):
-        raise ValueError("현재 정합·마스크·설정과 점군이 일치하지 않습니다. pointcloud 단계를 실행하세요.")
-    opts = cfg["mesh"]
-    # Texture the exact approved geometry when the reconstruction inputs match.
-    for marker in sorted((output / "mesh").glob("*/result.json"), reverse=True):
+    cloud_hash = sha256(cloud_path)
+    if record["input_signature"] != signature or record["pointcloud_sha256"] != cloud_hash:
+        raise ValueError("현재 설정·등록 영상이 저장된 점군과 일치하는지 확인하세요.")
+    mesh_dir = output / "mesh"
+    base_marker = None
+    for marker in sorted(mesh_dir.glob("*/result.json"), reverse=True):
         previous = json.loads(marker.read_text(encoding="utf-8"))
-        surface = marker.parent / "surface.ply"
-        if (previous.get("status") == "complete" and previous.get("trimming")
-                and previous.get("input_signature") == signature and previous.get("settings") == opts
-                and previous.get("pointcloud_sha256") == record["pointcloud_sha256"] and surface.is_file()):
-            mesh = o3d.io.read_triangle_mesh(str(surface))
-            save_textured_mesh(mesh, poses, K, previous["trimming"]["mask_frames"], load,
-                               surface.with_name("surface_textured.glb"))
+        if (previous.get("status") != "complete"
+                or previous.get("pointcloud_workspace") != record["workspace"]
+                or previous.get("input_signature") != signature or previous.get("pointcloud_sha256") != cloud_hash
+                or not (marker.parent / "surface.ply").is_file()):
+            continue
+        if previous.get("method") == BASE_METHOD and base_marker is None:
+            base_marker = marker
+        if previous.get("method") == METHOD:
+            textured = marker.parent / "surface_textured.glb"
+            if not textured.is_file():
+                mesh = o3d.io.read_triangle_mesh(str(marker.parent / "surface.ply"))
+                save_textured_mesh(mesh, poses, K, previous["texture_frames"], load, textured)
+            print(f"[메시] 기존 결과: {marker.parent}", flush=True)
             return
-    dest = output / "mesh" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+    cloud = o3d.io.read_point_cloud(str(cloud_path))
+    print(f"[메시] 기존 RGB 점군 {len(cloud.points):,}점 / 다시점 깊이 융합", flush=True)
+    if base_marker is None:
+        mesh, stats = build_mesh(cloud, cache, record, poses, K, shape, load)
+    else:
+        mesh = o3d.io.read_triangle_mesh(str(base_marker.parent / "surface.ply"))
+        stats = json.loads(base_marker.read_text(encoding="utf-8"))["observations"]
+        print(f"[메시] 저장된 깊이 메시 재사용: {base_marker.parent.name}",flush=True)
+    fusion = cache / record["workspace"]
+    depths = cache / record.get("depth_workspace", record["workspace"])
+    patch, repair = observed_mesh(cloud, fusion/"sam2_fusion"/"point_regions.npz",
+                                  depths, poses, fused_root=fusion, base_mesh=mesh)
+    mesh, repair["joined_vertices"] = join_surface(mesh, patch, stats["voxel_size"])
+    stats["gap_repair"] = repair
+    if not mesh.has_triangles() or not mesh.has_vertex_colors():
+        raise ValueError("여러 시점에서 지지된 색상 삼각형이 없습니다.")
+    dest = mesh_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     dest.mkdir(parents=True)
     surface = dest / "surface.ply"
-    cloud = o3d.io.read_point_cloud(str(cloud_path))
-    if not cloud.has_colors() or not cloud.has_normals():
-        raise ValueError("RGB and oriented normals are required for Screened Poisson.")
-    mesh, _ = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(cloud, depth=opts["depth"])
-    if not mesh.has_triangles() or not mesh.has_vertex_colors():
-        raise ValueError("Open3D Poisson produced no colored surface.")
-    trimming = trim_unsupported_faces(mesh, cloud, poses, K, dist, shape, mask_at, record["held_out"])
     if not o3d.io.write_triangle_mesh(str(surface), mesh):
         raise OSError(surface)
-    indices = record["held_out"] or record["anchors"][::cfg["pointcloud"]["validation_stride"]]
+    print(f"[메시] {len(mesh.triangles):,}면 / {surface}", flush=True)
+    held = record["held_out"]
+    indices = held or record["anchors"][::cfg["pointcloud"]["validation_stride"]]
     compare(dest / "comparisons", mesh, cloud, indices, poses, K, shape, load)
-    result = dict(status="complete", method="Open3D Screened Poisson", input_signature=signature,
-                  pointcloud_sha256=record["pointcloud_sha256"], settings=opts, comparison_frames=indices,
-                  independent_of_mvs=bool(record["held_out"]), triangles=len(mesh.triangles), trimming=trimming)
+    views = separated_views(poses, np.median(np.asarray(cloud.points), axis=0), held)
+    save_textured_mesh(mesh, poses, K, views, load, dest / "surface_textured.glb")
+    result = dict(status="complete", method=METHOD, input_signature=signature,
+                  pointcloud_sha256=cloud_hash, pointcloud_workspace=record["workspace"],
+                  comparison_frames=indices, independent_of_mvs=bool(held), texture_frames=views,
+                  triangles=len(mesh.triangles), observations=stats)
     (dest / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
-    save_textured_mesh(mesh, poses, K, trimming["mask_frames"], load, dest / "surface_textured.glb")
-    print(f"[메시] {surface} / 비교 이미지 {len(indices)}장", flush=True)
 
 
 if __name__ == "__main__":

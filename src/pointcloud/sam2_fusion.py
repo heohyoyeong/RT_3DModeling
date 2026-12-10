@@ -408,6 +408,7 @@ def filter_fused(xyz, colors, normals, depths, primary, final_stage, poses, came
     (audit/'summary.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     print(f'[SAM2 전역 검증 완료] {before:,}점 / 후보 {removed:,} / 실제 삭제 {removed:,} / 남음 {before-removed:,}',flush=True)
     print(f'[SAM2 삭제 후보 PLY] {audit/"rejected_candidates.ply"}',flush=True)
+    return surfaces
 
 
 def export_regions(cache, frame_ids, xyz, tracks):

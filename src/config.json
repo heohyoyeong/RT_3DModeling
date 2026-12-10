@@ -2,8 +2,8 @@
   "input_video": "../input/complex.mp4",
   "output_dir": "../output/complex",
   "run_stages": {
-    "segmentation": true,
-    "camera_registration": true,
+    "segmentation": false,
+    "camera_registration": false,
     "pointcloud": true,
     "mesh": false
   },
@@ -34,10 +34,7 @@
     "cross_view_min_inside_fraction": 0.5
   },
   "viewer": {
-    "file": "",
     "point_size": 2.5,
-    "show_coordinate_frame": false,
-    "show_wireframe": false,
     "background_color": [
       0.1,
       0.11,
