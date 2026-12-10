@@ -994,7 +994,8 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
                                         fusion_stats, graph)
                 from supported_patch import recover_supported_patches
                 recover_supported_patches(xyz, colors, normals, depths, poses, intrinsics, frame_ids,
-                                          track_masks, source, cache, images, transfers, surfaces, sam2_cfg)
+                                          track_masks, source, cache, images, transfers, surfaces, sam2_cfg,
+                                          graph=graph)
                 export_regions(cache,frame_ids,xyz,track_masks)
     if not xyz or not any(len(p) for p in xyz):
         raise ValueError("GoMVS: no masked surface passed multi-direction depth verification")

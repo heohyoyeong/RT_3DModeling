@@ -232,6 +232,47 @@ def independent_projection(world, ratio, origin, pose, camera, shape):
             & (np.linalg.norm(uv-other, axis=1) > 2))
 
 
+def photo_witnesses(world, ratio, centers, poses, votes, single_allowed=None):
+    """Find a pair of supporting photos with measurable parallax for each point."""
+    frames = np.full((len(world), 2), -1, np.int32)
+    scores = np.full((len(world), 2, 2), np.nan, np.float32)
+    previous = []
+    for frame, hits, evidence, camera, shape in votes:
+        fresh = frames[hits, 0] < 0
+        frames[hits[fresh], 0] = frame
+        scores[hits[fresh], 0] = evidence[fresh]
+        pending = frames[hits, 1] < 0
+        if single_allowed is not None:
+            pending &= ~single_allowed[hits]
+        hits, evidence = hits[pending], evidence[pending]
+        if not len(hits):
+            continue
+        for other, old_hits, old_evidence, old_camera, old_shape in previous:
+            rows, current, old = np.intersect1d(hits, old_hits, assume_unique=True,
+                                                return_indices=True)
+            pending = frames[rows, 1] < 0
+            rows, current, old = rows[pending], current[pending], old[pending]
+            if not len(rows):
+                continue
+            # The two cameras can have different pixel scales. Either photo
+            # can demonstrate that this pair resolves the alternative depths.
+            independent = independent_projection(world[rows], ratio[rows], centers[other],
+                                                  poses[frame], camera, shape)
+            reverse = np.flatnonzero(~independent)
+            if len(reverse):
+                r = rows[reverse]
+                independent[reverse] = independent_projection(world[r], ratio[r], centers[frame],
+                                                               poses[other], old_camera, old_shape)
+            paired = rows[independent]
+            frames[paired] = (other, frame)
+            scores[paired, 0] = old_evidence[old[independent]]
+            scores[paired, 1] = evidence[current[independent]]
+        pending = frames[hits, 1] < 0
+        if pending.any():
+            previous.append((frame, hits[pending], evidence[pending], camera, shape))
+    return frames, scores
+
+
 def choose_depth(i, baseline, eligible, donors, labels, gray, poses, cameras, centers, folder,
                  verification, surfaces, track_masks):
     near_normals = depth_normals(baseline, cameras[i], poses[i])
@@ -300,10 +341,7 @@ def choose_depth(i, baseline, eligible, donors, labels, gray, poses, cameras, ce
         ratio = near[pixels]/far
         normals = np.where((normals*rays).sum(1)[:,None] > 0, -normals, normals)
         direct = donor.measured_sample[rows]
-        first = np.full(len(pixels), -1, np.int32)
-        second = first.copy()
-        first_scores = np.full((len(pixels), 2), np.nan, np.float32)
-        second_scores = first_scores.copy()
+        votes = []
         for k in verification_frames(i, j, available):
             if k in donors:
                 view = gray[k], labels[k], cameras[k], donors[k].depth
@@ -324,20 +362,11 @@ def choose_depth(i, baseline, eligible, donors, labels, gray, poses, cameras, ce
             attempt_scores[dst,0] = donor_score[chosen]
             attempt_scores[dst,1] = check_score[record]
             good = stage == 4
-            hits, evidence = idx[good], check_score[good]
-            # Interpolated donors need two further distinct viewpoints. Check
-            # against the first witness too, so adjacent duplicates cannot vote twice.
-            previous = first[hits]
-            for v in np.unique(previous[previous >= 0]):
-                mask = (previous == v) & (second[hits] < 0) & ~direct[hits]
-                r = hits[mask]
-                separate = independent_projection(world[r], ratio[r], centers[v], poses[k], view[2], view[0].shape)
-                second[r[separate]] = k
-                second_scores[r[separate]] = evidence[mask][separate]
-            new = previous < 0
-            first[hits[new]] = k
-            first_scores[hits[new]] = evidence[new]
+            if good.any():
+                votes.append((k, idx[good], check_score[good], view[2], view[0].shape))
 
+        witnesses, witness_scores = photo_witnesses(world, ratio, centers, poses, votes, direct)
+        first, second = witnesses.T
         confirmed = (first >= 0) & (direct | (second >= 0))
         existing = winner[pixels] > 0
         disagrees = ((abs(winner[pixels]-far) >= .01*np.minimum(winner[pixels],far))
@@ -349,8 +378,8 @@ def choose_depth(i, baseline, eligible, donors, labels, gray, poses, cameras, ce
         pair[dst,0], pair[dst,1] = j, first[take]
         extra_frame[dst] = second[take]
         measured_pair[dst,0] = direct[take]
-        scores[dst,0], scores[dst,1] = donor_score[take], first_scores[take]
-        extra_scores[dst] = second_scores[take]
+        scores[dst,0], scores[dst,1] = donor_score[take], witness_scores[take,0]
+        extra_scores[dst] = witness_scores[take,1]
 
     from track_surfaces import surface_candidates
     from surface_photos import verify_surface

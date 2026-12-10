@@ -48,17 +48,15 @@ def _patch_votes(ref, near, far, valid):
 
 def verify_surface(i, pixels, z, normals, surface, baseline, near_normals, labels, gray,
                    poses, cameras, centers, donors, verification, track_masks):
-    from tracked_depth import independent_projection, warp_patch
+    from tracked_depth import photo_witnesses, warp_patch
 
-    frames = np.full((len(pixels),2), -1, np.int32)
-    scores = np.full((len(pixels),2,2), np.nan, np.float32)
     near_veto = np.full(len(pixels), -1, np.int32)
-    if not len(pixels):
+    if not len(pixels) or surface.label not in track_masks[i].index:
+        frames = np.full((len(pixels),2), -1, np.int32)
+        scores = np.full((len(pixels),2,2), np.nan, np.float32)
         return frames, scores, near_veto
     label = surface.label
     reference = track_masks[i]
-    if label not in reference.index:
-        return frames, scores, near_veto
     y, x = np.unravel_index(pixels, baseline.shape)
     h,w = baseline.shape
     inv = (np.linalg.inv(cameras[i]).T @ poses[i][:,:3]).astype(np.float32)
@@ -70,6 +68,7 @@ def verify_surface(i, pixels, z, normals, surface, baseline, near_normals, label
     dx,dy = np.meshgrid(np.arange(-6,7,2),np.arange(-6,7,2))
     dx,dy = dx.ravel(),dy.ravel()
     mid = len(dx)//2
+    votes = []
     for k in _views(i, donors, verification):
         if k in donors:
             other, core, camera, observed = gray[k], labels[k], cameras[k], donors[k].depth
@@ -90,6 +89,7 @@ def verify_surface(i, pixels, z, normals, surface, baseline, near_normals, label
                 raw = np.unpackbits(tracked.bits[tracked.index[label]], axis=1, count=other.shape[1])
         elif len(verification)>2:
             raw = verification[2](k,label)
+        hits, photo_scores = [], []
         for start in range(0,len(rows),1024):
             b = rows[start:start+1024]
             xx,yy = x[b,None]+dx, y[b,None]+dy
@@ -120,17 +120,10 @@ def verify_surface(i, pixels, z, normals, surface, baseline, near_normals, label
             valid &= ~((near_obs > 0) & (near_obs < .98*nz) & (near_id != ref_id))
             far_win, close_win, evidence = _patch_votes(ref,near,far,valid)
             near_veto[b[close_win]] = k
-            hits, evidence = b[far_win], evidence[far_win]
-            first = frames[hits,0].copy()
-            for previous in np.unique(first[first >= 0]):
-                mask = (first == previous) & (frames[hits,1] < 0)
-                indices = hits[mask]
-                independent = independent_projection(world[indices],ratio[indices],centers[previous],
-                                                     poses[k],camera,other.shape)
-                accepted = indices[independent]
-                frames[accepted,1] = k
-                scores[accepted,1] = evidence[mask][independent]
-            fresh = first < 0
-            frames[hits[fresh],0] = k
-            scores[hits[fresh],0] = evidence[fresh]
+            if far_win.any():
+                hits.append(b[far_win])
+                photo_scores.append(evidence[far_win].astype(np.float32))
+        if hits:
+            votes.append((k, np.concatenate(hits), np.concatenate(photo_scores), camera, other.shape))
+    frames, scores = photo_witnesses(world, ratio, centers, poses, votes)
     return frames, scores, near_veto

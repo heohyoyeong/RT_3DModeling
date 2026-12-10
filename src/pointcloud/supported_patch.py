@@ -110,6 +110,73 @@ def _directions(center, points):
     return rays / np.maximum(np.linalg.norm(rays, axis=1, keepdims=True), 1e-12)
 
 
+def _measured_interior(x, y, labels, core, measured, normal, offset, inverse):
+    """Require the four surrounding measured rays to hit the same tracked plane."""
+    h, w = measured.shape
+    inside = (x >= 2) & (x < w-2) & (y >= 2) & (y < h-2)
+    # n . K^-1 [u, v, 1] is linear in pixel coordinates.
+    a, b, c = (normal @ inverse).T
+    center_dot = a*x + b*y + c
+    for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+        xx, yy = (x + dx).clip(0, w-1), (y + dy).clip(0, h-1)
+        depth = measured[yy, xx]
+        residual = abs(depth * (center_dot + dx*a + dy*b) - offset)
+        inside &= (core[yy, xx] == labels) & (depth > 0) & (residual < .01 * abs(offset))
+    return inside
+
+
+def _neighbor_planes(frame, xy, patches, tracks, poses, cameras, neighbors):
+    """Intersect frozen donor planes with measured rays that lack local vertices."""
+    from sam2_fusion import project
+
+    x, y = xy.T
+    _, _, measured = patches[frame]
+    core = tracks[frame].core
+    labels = core[y, x]
+    ref = poses[frame]
+    center = -ref[:, :3].T @ ref[:, 3]
+    inverse = np.linalg.inv(cameras[frame])
+    rays = np.column_stack((x, y, np.ones(len(x)))) @ inverse.T
+    raw = measured[y, x]
+    world = (rays * raw[:, None] - ref[:, 3]) @ ref[:, :3]
+    best_z = np.zeros(len(x), np.float32)
+    best_normal = np.zeros((len(x), 3), np.float32)
+    best_error = np.full(len(x), np.inf)
+    for j in neighbors:
+        if j == frame or j not in patches:
+            continue
+        pose, camera = poses[j], cameras[j]
+        plane_z, plane_normal, _ = patches[j]
+        uv, expected = project(world, pose, camera)
+        hj, wj = plane_z.shape
+        rows = np.flatnonzero((expected > 0) & (uv[:, 0] >= 0) & (uv[:, 0] <= wj-1)
+                              & (uv[:, 1] >= 0) & (uv[:, 1] <= hj-1))
+        u, v = np.rint(uv[rows]).astype(np.int32).T
+        z = plane_z[v, u]
+        matched = ((tracks[j].core[v, u] == labels[rows]) & (z > 0)
+                   & (abs(expected[rows] - z) < .01 * expected[rows]))
+        rows, u, v, z = rows[matched], u[matched], v[matched], z[matched]
+        if not len(rows):
+            continue
+        # Intersect the actual donor triangle's plane with the reference ray.
+        # Nearest-pixel Z alone is biased on an oblique surface.
+        n = plane_normal[v, u]
+        donor_rays = np.column_stack((u, v, np.ones(len(u)))) @ np.linalg.inv(camera).T
+        offset = ((donor_rays * z[:, None] - (pose[:, :3] @ center + pose[:, 3])) * n).sum(1)
+        ref_normal = n @ pose[:, :3] @ ref[:, :3].T
+        denom = (rays[rows] * ref_normal).sum(1)
+        predicted = np.divide(offset, denom, out=np.zeros_like(offset), where=abs(denom) > 1e-8)
+        error = abs(predicted - raw[rows]) / raw[rows]
+        valid = (error < .01) & (error < best_error[rows])
+        valid &= _measured_interior(x[rows], y[rows], labels[rows], core, measured,
+                                    ref_normal, offset, inverse)
+        take = rows[valid]
+        best_z[take] = predicted[valid]
+        best_normal[take] = ref_normal[valid]
+        best_error[take] = error[valid]
+    return best_z, best_normal
+
+
 def _verify(frame, xy, points, normals, labels, patches, tracks, depths, poses, cameras, centers, cfg):
     from sam2_fusion import project, independent_add
 
@@ -153,19 +220,14 @@ def _verify(frame, xy, points, normals, labels, patches, tracks, depths, poses, 
         # fixed by the reference's final points. Do not cross a region boundary.
         local = points[rows] @ p[:,:3].T + p[:,3]
         offset = (local*normal_cam).sum(1)
-        interior = (x>=2) & (x<w-2) & (y>=2) & (y<h-2)
         inverse = np.linalg.inv(k)
-        for dx,dy in ((-2,0),(2,0),(0,-2),(0,2)):
-            xx,yy = (x+dx).clip(0,w-1),(y+dy).clip(0,h-1)
-            pixel_ray = np.column_stack((xx,yy,np.ones(len(xx)))) @ inverse.T
-            residual = abs(measured[yy,xx]*(normal_cam*pixel_ray).sum(1)-offset)
-            interior &= ((tracks[other].core[yy,xx]==labels[rows]) & (measured[yy,xx]>0)
-                         & (residual < .01*abs(offset)))
+        interior = _measured_interior(x, y, labels[rows], tracks[other].core, measured,
+                                      normal_cam, offset, inverse)
         aligned = anchored | ((z == 0) & interior)
         # Return the other camera's measured pixel to the original photograph.
         pixels = np.column_stack((x,y,np.ones(len(rows))))
         observed = measured[y,x]
-        back = ((pixels @ np.linalg.inv(k).T)*observed[:,None] - p[:,3]) @ p[:,:3]
+        back = ((pixels @ inverse.T)*observed[:,None] - p[:,3]) @ p[:,:3]
         uv, back_z = project(back,poses[frame],cameras[frame])
         # A reference between two cameras has a short baseline to each even
         # when those cameras observe the patch from distinctly different angles.
@@ -200,14 +262,16 @@ def _verify(frame, xy, points, normals, labels, patches, tracks, depths, poses, 
 
 
 def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, frame_ids,
-                              tracks, source, cache, images, transfers, surfaces, cfg):
+                              tracks, source, cache, images, transfers, surfaces, cfg, graph=None):
     """Only previously retained points can define a patch. New points never become witnesses."""
     import cv2
     import json
     from sam2_fusion import classify, diverse_views
 
     patches, candidates, original_masks = {}, {}, {}
+    rejected_depths = {}
     centers = {i:-poses[i][:,:3].T @ poses[i][:,3] for i in frame_ids}
+    print(f"[표면 복구] {len(frame_ids)}개 시점의 기존 점으로 평면 계산", flush=True)
     for idx,i in enumerate(frame_ids):
         mask = cv2.imread(str(cache/f'{i:06d}_fused.png'),cv2.IMREAD_GRAYSCALE)
         if mask is None or np.count_nonzero(mask) != len(xyz[idx]):
@@ -219,7 +283,7 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
             early = np.all(scores[:2] > thresholds[:2],axis=0)
             fine = scores[2] > thresholds[2]
             raw = data['depth']
-            usable = data['in_range'] & (raw > 0) & np.isfinite(scores).all(0)
+            usable = data['in_range'] & np.isfinite(raw) & (raw > 0) & np.isfinite(scores).all(0)
         if transfers:
             usable &= ~transfers[i][0]
         usable &= tracks[i].core >= 0
@@ -228,25 +292,55 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
         camera_xyz = xyz[idx] @ pos[:,:3].T + pos[:,3]
         patch_z, patch_normal = local_surface(camera_xyz, np.column_stack((x,y)), tracks[i].core,
                                               cameras[i], usable & (early | fine))
+        no_local_plane = patch_z == 0
         # A plane predicts Z only inside its measured support. The unmodified
         # network depth must agree on the same ray before it can corroborate it.
         patch_z[~(usable & (early | fine) & (abs(raw-patch_z)<.01*patch_z))] = 0
+        removed_path = cache / 'free_space_deletions' / f'{i:06d}.npz'
+        if removed_path.is_file():
+            with np.load(removed_path, allow_pickle=False) as removed:
+                rx, ry = removed['origin_xy'].T
+                removed_z = removed['xyz'] @ pos[2, :3] + pos[2, 3]
+            # A pruned surface cannot reappear as a candidate or witness.
+            # The same source pixel may still measure a different depth layer.
+            tolerance = .01 * removed_z
+            same_layer = ((abs(raw[ry, rx] - removed_z) < tolerance)
+                          | (abs(patch_z[ry, rx] - removed_z) < tolerance))
+            usable[ry[same_layer], rx[same_layer]] = False
+            patch_z[ry[same_layer], rx[same_layer]] = 0
+            rejected_depths[i] = (rx, ry, removed_z)
         measured = np.where(usable & (early | fine), raw, 0).astype(np.float32)
         patches[i] = patch_z,patch_normal,measured
-        candidates[i] = (mask==0) & early & ~fine & (patch_z>0)
+        can_propose = (patch_z > 0) | (no_local_plane & bool(graph and graph.get(i)))
+        candidates[i] = (mask == 0) & early & ~fine & (measured > 0) & can_propose
 
     summary = {}
+    neighbor_pixels = {}
     for idx,i in enumerate(frame_ids):
         y,x = np.nonzero(candidates[i])
         if cfg['target_track_ids']:
             take = tracks[i].selected(cfg['target_track_ids'],x,y)
             x,y = x[take],y[take]
         xy = np.column_stack((x,y))
-        z,normal_map,_ = patches[i]
+        local_z, normal_map, _ = patches[i]
+        z = local_z[y, x]
+        ref_normal = normal_map[y, x]
+        borrowed = z == 0
+        if borrowed.any():
+            z[borrowed], ref_normal[borrowed] = _neighbor_planes(
+                i, xy[borrowed], patches, tracks, poses, cameras, graph[i])
+            if i in rejected_depths:
+                rx, ry, rejected = rejected_depths[i]
+                veto_z = np.zeros_like(local_z)
+                veto_z[ry, rx] = rejected
+                z[borrowed & (abs(z - veto_z[y, x]) < .01 * veto_z[y, x])] = 0
+            valid = z > 0
+            xy, z, ref_normal, borrowed = xy[valid], z[valid], ref_normal[valid], borrowed[valid]
+            x, y = xy.T
         p = poses[i]
         cam = np.column_stack((x,y,np.ones(len(x)))) @ np.linalg.inv(cameras[i]).T
-        points = (cam*z[y,x,None]-p[:,3]) @ p[:,:3]
-        normal = normal_map[y,x] @ p[:,:3]
+        points = (cam*z[:,None]-p[:,3]) @ p[:,:3]
+        normal = ref_normal @ p[:,:3]
         normal[(normal*(centers[i]-points)).sum(1)<0] *= -1
         labels = tracks[i].core[y,x]
         keep = _verify(i,xy,points,normal,labels,patches,tracks,depths,poses,cameras,centers,cfg) if len(x) else np.zeros(0,bool)
@@ -258,7 +352,13 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
                 subset = region_rows[start:start+8192]
                 _,neg,_,region = classify(points[subset],labels[subset],i,views,poses,cameras,tracks,surfaces,centers,cfg)
                 keep[subset] &= (neg < cfg['min_negative_views']) & ~region
-        summary[i] = dict(candidates=len(x),multiview=len(rows),added=int(keep.sum()))
+        summary[i] = dict(candidates=len(x),multiview=len(rows),added=int(keep.sum()),
+                          added_from_neighbors=int((keep & borrowed).sum()))
+        selected = keep & borrowed
+        neighbor_pixels[str(i)] = (y[selected]*local_z.shape[1] + x[selected]).astype(np.int32)
+        if (idx + 1) % 10 == 0 or idx + 1 == len(frame_ids):
+            count = sum(row['added'] for row in summary.values())
+            print(f"[표면 복구] {idx+1}/{len(frame_ids)}개 시점 검증 / 누적 {count:,}점 추가", flush=True)
         if not keep.any():
             continue
         old = original_masks[i]
@@ -277,6 +377,7 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
         if not cv2.imwrite(str(cache/f'{i:06d}_fused.png'),old) or not cv2.imwrite(str(recovered_path),recovered):
             raise OSError(f"Cannot write recovered point raster for frame {i}")
     report_path = cache/'sam2_fusion'/'summary.json'
+    np.savez_compressed(report_path.with_name('neighbor_patch_pixels.npz'), **neighbor_pixels)
     report = json.loads(report_path.read_text(encoding='utf-8'))
     count = sum(row['added'] for row in summary.values())
     report.update(patch_recovery=summary, patch_points_added=count, final_points=sum(map(len,xyz)))
