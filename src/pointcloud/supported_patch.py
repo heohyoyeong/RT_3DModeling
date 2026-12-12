@@ -125,6 +125,57 @@ def _measured_interior(x, y, labels, core, measured, normal, offset, inverse):
     return inside
 
 
+def _extend_planes(patch, core, camera, no_local_plane, rejected):
+    """Continue a frozen triangle at most eight pixels along measured, same-track rays."""
+    from scipy.ndimage import distance_transform_edt
+
+    plane, normals, measured = patch
+    anchors = plane > 0
+    if not anchors.any():
+        return patch
+    radius = 8
+    distance, nearest = distance_transform_edt(~anchors, return_indices=True)
+    y, x = np.nonzero(no_local_plane & ~anchors & (measured > 0) & (distance <= radius))
+    if not len(x):
+        return patch
+    sy, sx = nearest[:, y, x]
+    normal = normals[sy, sx]
+    inverse = np.linalg.inv(camera)
+    a, b, c = (normal @ inverse).T
+    offset = plane[sy, sx] * (a*sx + b*sy + c)
+    denominator = a*x + b*y + c
+    z = np.divide(offset, denominator, out=np.zeros_like(offset), where=abs(denominator) > 1e-8)
+    labels = core[y, x]
+    keep = (labels >= 0) & (z > 0) & _measured_interior(x, y, labels, core, measured, normal, offset, inverse)
+    # A triangle whose depth failed the original measurement is a barrier.
+    # Every intervening pixel must have measured the same sheet.
+    traversable = anchors | no_local_plane
+
+    def agrees(xx, yy):
+        dot = a*xx + b*yy + c
+        depth = measured[yy, xx]
+        match = (traversable[yy, xx] & (core[yy, xx] == labels) & (depth > 0)
+                 & (abs(depth * dot - offset) < .01 * abs(offset)))
+        if rejected is not None:
+            rejected_dot = rejected[yy, xx] * dot
+            match &= abs(rejected_dot - offset) >= .01 * abs(rejected_dot)
+        return match
+
+    prev_x, prev_y = x, y
+    for step in range(1, radius+1):
+        xx = np.rint(x + (step/radius)*(sx-x)).astype(np.int32)
+        yy = np.rint(y + (step/radius)*(sy-y)).astype(np.int32)
+        # Check both sides of a diagonal pixel crossing. A one-pixel gap or
+        # foreign track at a corner must not connect two otherwise valid areas.
+        keep &= agrees(xx, yy) & agrees(prev_x, yy) & agrees(xx, prev_y)
+        prev_x, prev_y = xx, yy
+    keep &= agrees(x, y)
+    extended_z, extended_normal = plane.copy(), normals.copy()
+    extended_z[y[keep], x[keep]] = z[keep]
+    extended_normal[y[keep], x[keep]] = normal[keep]
+    return extended_z, extended_normal, measured
+
+
 def _neighbor_planes(frame, xy, patches, tracks, poses, cameras, neighbors):
     """Intersect frozen donor planes with measured rays that lack local vertices."""
     from sam2_fusion import project
@@ -268,7 +319,7 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
     import json
     from sam2_fusion import classify, diverse_views
 
-    patches, candidates, original_masks = {}, {}, {}
+    patches, extended, candidates, original_masks = {}, {}, {}, {}
     rejected_depths = {}
     centers = {i:-poses[i][:,:3].T @ poses[i][:,3] for i in frame_ids}
     print(f"[표면 복구] {len(frame_ids)}개 시점의 기존 점으로 평면 계산", flush=True)
@@ -308,10 +359,13 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
                           | (abs(patch_z[ry, rx] - removed_z) < tolerance))
             usable[ry[same_layer], rx[same_layer]] = False
             patch_z[ry[same_layer], rx[same_layer]] = 0
-            rejected_depths[i] = (rx, ry, removed_z)
+            rejected_depths[i] = np.zeros_like(patch_z)
+            rejected_depths[i][ry, rx] = removed_z
         measured = np.where(usable & (early | fine), raw, 0).astype(np.float32)
         patches[i] = patch_z,patch_normal,measured
-        can_propose = (patch_z > 0) | (no_local_plane & bool(graph and graph.get(i)))
+        extended[i] = _extend_planes(patches[i], tracks[i].core, cameras[i], no_local_plane,
+                                     rejected_depths.get(i))
+        can_propose = (extended[i][0] > 0) | (no_local_plane & bool(graph and graph.get(i)))
         candidates[i] = (mask == 0) & early & ~fine & (measured > 0) & can_propose
 
     summary = {}
@@ -326,34 +380,56 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
         z = local_z[y, x]
         ref_normal = normal_map[y, x]
         borrowed = z == 0
-        if borrowed.any():
+        neighbors = graph.get(i, ()) if graph else ()
+        if borrowed.any() and neighbors:
             z[borrowed], ref_normal[borrowed] = _neighbor_planes(
-                i, xy[borrowed], patches, tracks, poses, cameras, graph[i])
-            if i in rejected_depths:
-                rx, ry, rejected = rejected_depths[i]
-                veto_z = np.zeros_like(local_z)
-                veto_z[ry, rx] = rejected
-                z[borrowed & (abs(z - veto_z[y, x]) < .01 * veto_z[y, x])] = 0
-            valid = z > 0
-            xy, z, ref_normal, borrowed = xy[valid], z[valid], ref_normal[valid], borrowed[valid]
-            x, y = xy.T
+                i, xy[borrowed], patches, tracks, poses, cameras, neighbors)
+        original_proposal = z > 0
+        missing = ~original_proposal
+        ext_z, ext_normal, _ = extended[i]
+        z[missing], ref_normal[missing] = ext_z[y[missing], x[missing]], ext_normal[y[missing], x[missing]]
+        borrowed[missing] = z[missing] == 0
+        missing = z == 0
+        if missing.any() and neighbors:
+            z[missing], ref_normal[missing] = _neighbor_planes(
+                i, xy[missing], extended, tracks, poses, cameras, neighbors)
+        valid = z > 0
+        if i in rejected_depths:
+            rz = rejected_depths[i][y, x]
+            valid &= abs(z - rz) >= .01 * rz
+        xy, z, ref_normal = xy[valid], z[valid], ref_normal[valid]
+        borrowed, original_proposal = borrowed[valid], original_proposal[valid]
+        x, y = xy.T
         p = poses[i]
         cam = np.column_stack((x,y,np.ones(len(x)))) @ np.linalg.inv(cameras[i]).T
         points = (cam*z[:,None]-p[:,3]) @ p[:,:3]
         normal = ref_normal @ p[:,:3]
         normal[(normal*(centers[i]-points)).sum(1)<0] *= -1
         labels = tracks[i].core[y,x]
-        keep = _verify(i,xy,points,normal,labels,patches,tracks,depths,poses,cameras,centers,cfg) if len(x) else np.zeros(0,bool)
-        rows = np.flatnonzero(keep)
-        for label in np.unique(labels[rows]):
-            region_rows = rows[labels[rows] == label]
-            views = diverse_views(i,points[region_rows],centers,cfg['max_validation_views'])
-            for start in range(0,len(region_rows),8192):
-                subset = region_rows[start:start+8192]
-                _,neg,_,region = classify(points[subset],labels[subset],i,views,poses,cameras,tracks,surfaces,centers,cfg)
-                keep[subset] &= (neg < cfg['min_negative_views']) & ~region
-        summary[i] = dict(candidates=len(x),multiview=len(rows),added=int(keep.sum()),
-                          added_from_neighbors=int((keep & borrowed).sum()))
+        verified = np.zeros(len(x), bool)
+        keep = np.zeros(len(x), bool)
+        added_by_extension = 0
+        # Preserve the original proposals and their validation cameras. Only
+        # unresolved rays may use the extended maps, which are frozen as well.
+        for maps in (patches, extended):
+            test = np.flatnonzero(original_proposal if maps is patches else ~verified)
+            if not len(test):
+                continue
+            passed = _verify(i, xy[test], points[test], normal[test], labels[test], maps,
+                             tracks, depths, poses, cameras, centers, cfg)
+            rows = test[passed]
+            verified[rows] = True
+            for label in np.unique(labels[rows]):
+                region_rows = rows[labels[rows] == label]
+                views = diverse_views(i,points[region_rows],centers,cfg['max_validation_views'])
+                for start in range(0,len(region_rows),8192):
+                    subset = region_rows[start:start+8192]
+                    _,neg,_,region = classify(points[subset],labels[subset],i,views,poses,cameras,tracks,surfaces,centers,cfg)
+                    keep[subset] = (neg < cfg['min_negative_views']) & ~region
+            if maps is extended:
+                added_by_extension = int(keep[rows].sum())
+        summary[i] = dict(candidates=len(x),multiview=int(verified.sum()),added=int(keep.sum()),
+                          added_from_neighbors=int((keep & borrowed).sum()), added_by_extension=added_by_extension)
         selected = keep & borrowed
         neighbor_pixels[str(i)] = (y[selected]*local_z.shape[1] + x[selected]).astype(np.int32)
         if (idx + 1) % 10 == 0 or idx + 1 == len(frame_ids):
