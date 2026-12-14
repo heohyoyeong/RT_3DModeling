@@ -109,7 +109,7 @@ COLMAP과 OpenCV의 픽셀 중심 차이를 보정한다. 외부 기준 거리�
 
 #### 3.5 관측 근거 기반 점군 표면 복구 (Supported Patch Recovery)
 
-**소스:** [supported_patch.py](src/pointcloud/supported_patch.py), [tracked_planes.py](src/pointcloud/tracked_planes.py)
+**소스:** [supported_patch.py](src/pointcloud/supported_patch.py)
 
 기본 전체 장면의 SAM2 최종 융합·공간 검증 이후, 최종 점군 저장 전에 실행한다.
 
@@ -121,9 +121,7 @@ COLMAP과 OpenCV의 픽셀 중심 차이를 보정한다. 외부 기준 거리�
 
 이미 제거된 동일 깊이층은 다시 복구하지 않도록 제한하며, 새로 복구된 점은 또 다른 복구점의 증인으로 사용하지 않는다. 임의의 구멍을 완전히 메우는 방식은 아니다.
 
-무늬가 적고 누락이 많은 넓은 영역에서는 여러 시점에 걸쳐 같은 마스크에 속한 원래 융합점으로 평면을 추정한다. 평면의 관측 범위와 마스크 내부가 겹치는 곳에서만 후보를 만들고, 서로 다른 방향의 다른 카메라 두 대 이상에서 깊이·주변 깊이·색상이 일치해야 채택한다. 등록된 특징점을 가리는 후보와 이미 확인한 앞쪽 물체를 덮는 후보는 제외한다.
-
-`sam2_fusion_summary.json`에서 국소 복구점 수는 `patch_points_added`, 추적 평면 복구점 수는 `tracked_plane_points`, 특징점과 충돌한 후보 수는 `tracked_plane_sparse_conflicts`, 최종 점 수는 `final_points`로 확인한다.
+복구 통계는 `sam2_fusion_summary.json`의 `patch_recovery`, `patch_points_added`, `final_points`에서 확인할 수 있다. 이전 README의 RegionGeometry 독립 평면 삭제 단계는 현재 진입 경로에 존재하지 않는다.
 
 #### 3.6 결과 저장
 
@@ -333,7 +331,6 @@ python src/mesh/generate.py
 |---|---|---|
 | enabled | true | SAM2 융합 활성화 |
 | target_track_ids | [] | 전체 영역 대상 |
-| remove_ground | false | 등록점과 깊이로 확인한 지면을 융합 전에 제외 |
 | region_strict | true | 엄격한 영역 융합 |
 | region_min_independent_views | 2 | 최소 독립 영역 지지 방향 |
 | region_margin_px | 2 | 영역 판정 경계 여유 |
@@ -347,8 +344,6 @@ python src/mesh/generate.py
 | min_interior_samples | 5 | 내부 깊이 최소 샘플 |
 | min_retained_fraction | 0.55 | 점군 보존율 기준 |
 | retention_policy | apply | 보존율 미달 시 경고 후 적용 |
-
-`full_scene`에서 자동 추적과 SAM2 융합을 사용할 때 `pointcloud.sam2_fusion.remove_ground`를 `true`로 지정하면 지면 제거를 켤 수 있다. 등록된 카메라의 위쪽 방향과 희소점 분포, 여러 깊이 영상의 하단을 함께 검사한다. 근거가 부족하면 전체 장면을 처리한다. 깊이 추론 뒤에 지면 내부를 융합 후보에서 빼고, 마지막에 표면 방향으로 남은 지면 조각을 검사한다. 제외한 후보 수와 최종 제거점 수는 `sam2_fusion_summary.json`의 `ground_plane`에 기록한다.
 
 현재 TSDF voxel 크기, SDF truncation, stereo 검증 및 gap repair의 주요 상수는 Mesh 소스코드에서 결정된다.
 
