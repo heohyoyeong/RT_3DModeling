@@ -312,8 +312,28 @@ def _verify(frame, xy, points, normals, labels, patches, tracks, depths, poses, 
     return votes >= minimum
 
 
+def append_samples(xyz, colors, normals, idx, i, cache, old, image, xy, points, normal):
+    """Keep cloud rows in the same raster order as the source pixel records."""
+    import cv2
+    x, y = xy.T
+    pixel_ids = y*old.shape[1]+x
+    order = np.argsort(np.r_[np.flatnonzero(old),pixel_ids])
+    xyz[idx] = np.concatenate((xyz[idx],points))[order]
+    colors[idx] = np.concatenate((colors[idx],image[y,x]/255.))[order]
+    normals[idx] = np.concatenate((normals[idx],normal))[order]
+    old[y,x] = 255
+    recovered_path = cache/f'{i:06d}_recovered.png'
+    recovered = cv2.imread(str(recovered_path),cv2.IMREAD_GRAYSCALE)
+    if recovered is None:
+        raise OSError(recovered_path)
+    recovered[y,x] = 255
+    if not cv2.imwrite(str(cache/f'{i:06d}_fused.png'),old) or not cv2.imwrite(str(recovered_path),recovered):
+        raise OSError(f"Cannot write recovered point raster for frame {i}")
+
+
 def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, frame_ids,
-                              tracks, source, cache, images, transfers, surfaces, cfg, graph=None):
+                              tracks, source, cache, images, transfers, surfaces, cfg, graph=None,
+                              excluded=None):
     """Only previously retained points can define a patch. New points never become witnesses."""
     import cv2
     import json
@@ -337,6 +357,8 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
             usable = data['in_range'] & np.isfinite(raw) & (raw > 0) & np.isfinite(scores).all(0)
         if transfers:
             usable &= ~transfers[i][0]
+        if excluded:
+            usable &= ~excluded[i]
         usable &= tracks[i].core >= 0
         pos = poses[i]
         y,x = np.nonzero(mask)
@@ -437,21 +459,8 @@ def recover_supported_patches(xyz, colors, normals, depths, poses, cameras, fram
             print(f"[표면 복구] {idx+1}/{len(frame_ids)}개 시점 검증 / 누적 {count:,}점 추가", flush=True)
         if not keep.any():
             continue
-        old = original_masks[i]
-        y,x = y[keep],x[keep]
-        pixel_ids = y*old.shape[1]+x
-        order = np.argsort(np.r_[np.flatnonzero(old),pixel_ids])
-        xyz[idx] = np.concatenate((xyz[idx],points[keep]))[order]
-        colors[idx] = np.concatenate((colors[idx],images[i][y,x]/255.))[order]
-        normals[idx] = np.concatenate((normals[idx],normal[keep]))[order]
-        old[y,x] = 255
-        recovered_path = cache/f'{i:06d}_recovered.png'
-        recovered = cv2.imread(str(recovered_path),cv2.IMREAD_GRAYSCALE)
-        if recovered is None:
-            raise OSError(recovered_path)
-        recovered[y,x] = 255
-        if not cv2.imwrite(str(cache/f'{i:06d}_fused.png'),old) or not cv2.imwrite(str(recovered_path),recovered):
-            raise OSError(f"Cannot write recovered point raster for frame {i}")
+        append_samples(xyz, colors, normals, idx, i, cache, original_masks[i], images[i],
+                       xy[keep], points[keep], normal[keep])
     report_path = cache/'sam2_fusion'/'summary.json'
     np.savez_compressed(report_path.with_name('neighbor_patch_pixels.npz'), **neighbor_pixels)
     report = json.loads(report_path.read_text(encoding='utf-8'))

@@ -83,8 +83,10 @@ def options(opts):
                   min_retained_fraction=0.55, retention_policy="apply",
                   min_interior_samples=5, max_validation_views=24, target_track_ids=[],
                   region_strict=True, region_margin_px=2, region_min_conflicts=2,
-                  region_min_independent_views=2)
+                  region_min_independent_views=2, remove_ground=False)
     config.update(opts or {})
+    if not isinstance(config['remove_ground'], bool):
+        raise ValueError("sam2_fusion.remove_ground must be a boolean")
     for k in ('depth_margin','support_tolerance','interior_depth_spread'):
         if not 0 < float(config[k]) < .5:
             raise ValueError(f'sam2_fusion.{k} must be in (0, 0.5)')

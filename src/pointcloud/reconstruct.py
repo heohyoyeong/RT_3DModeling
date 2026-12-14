@@ -63,6 +63,8 @@ def main():
     # invalidate depth inference for fusion-only parameter changes.
     def depth_signature(value):
         value = dict(value or {})
+        # Registered video tracks are applied in fusion, after GoMVS inference.
+        value.pop("sam2_tracking", None)
         pointcloud = dict(value.get("pointcloud", {}))
         pointcloud.pop("sam2_fusion", None)
         value["pointcloud"] = pointcloud
@@ -95,6 +97,8 @@ def main():
         print(f"[SAM2 추적 마스크] {tracking.name} / 등록된 깊이 시점에 적용", flush=True)
     if fusion_cfg["target_track_ids"] and (tracking is None or not fusion_cfg["enabled"]):
         raise ValueError("target_track_ids requires full_scene, auto_tracking and enabled sam2_fusion")
+    if fusion_cfg["remove_ground"] and (tracking is None or not fusion_cfg["enabled"]):
+        raise ValueError("remove_ground requires full_scene, auto_tracking and enabled sam2_fusion")
     if not fusion_cfg["enabled"]:
         init_audit(cache, "disabled", fusion_cfg)
     elif not full_scene:
@@ -168,6 +172,8 @@ def main():
         region_files = ("region_points.ply","unknown_region_points.ply","point_regions.npz",
                         "region_counts.json","region_gate_rejected.ply")
         if full_scene and fusion_cfg['enabled']:
+            if audit_summary.get('ground_plane'):
+                record['ground_plane'] = audit_summary['ground_plane']
             for name in region_files:
                 if not (audit_dir/name).is_file():
                     raise RuntimeError(f'Missing SAM2 region output: {name}')

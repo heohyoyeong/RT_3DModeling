@@ -748,6 +748,8 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
     sam2_cfg = None
     track_masks = {}
     transfers = {}
+    ground = None
+    excluded = {}
     fusion_stats = {}
     gate_xyz, gate_rgb = [], []
     if tracked and region_paths is not None:
@@ -756,10 +758,20 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
         if cfg["enabled"]:
             sam2_cfg = cfg
             track_masks = {i: TrackMasks(region_paths[i]) for i in depths}
+            if cfg['remove_ground']:
+                from ground_plane import detect_ground
+                ground = detect_ground(objects, poses, intrinsics, depths)
+                if ground is not None:
+                    excluded = {i: ground.mask(z, poses[i], intrinsics[i]) for i, z in depths.items()}
+                    skipped = sum(int((mask & (reference_masks[i] | final_stage[i])).sum())
+                                  for i, mask in excluded.items())
+                    print(f"[지면] 융합 후보 {skipped:,}개 제외", flush=True)
+                else:
+                    print("[지면] 등록점과 깊이에서 공통 지면을 확정하지 못해 전체 장면 처리", flush=True)
             from tracked_depth import refine_depths
             transfers = refine_depths(depths, reference_masks, final_stage, track_masks,
                                       objects, intrinsics, poses, images, source, cache, planar_depth_intervals,
-                                      verification)
+                                      verification, excluded=excluded)
             print("[SAM2 융합] 추적 ID와 깊이 근거를 실제 융합에 적용", flush=True)
     if edges is not None:
         from multiview_boundaries import crosses_boundary
@@ -786,7 +798,10 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
                  for i, mask in originals.items()}
     for index, (i, depth) in enumerate(depths.items(), 1):
         transferred = transfers[i][0] if transfers else np.zeros(depth.shape, bool)
-        y,x = np.nonzero(final_stage[i] | reference_masks[i] | transferred)
+        candidates = final_stage[i] | reference_masks[i]
+        if excluded:
+            candidates &= ~excluded[i]
+        y,x = np.nonzero(candidates | transferred)
         if not len(x):
             write_image(cache/f"{i:06d}_fused.png", np.zeros(depth.shape, np.uint8))
             write_image(cache/f"{i:06d}_recovered.png", np.zeros(depth.shape, np.uint8))
@@ -995,7 +1010,14 @@ def fuse(depths, reference_masks, final_stage, images, poses, intrinsics, origin
                 from supported_patch import recover_supported_patches
                 recover_supported_patches(xyz, colors, normals, depths, poses, intrinsics, frame_ids,
                                           track_masks, source, cache, images, transfers, surfaces, sam2_cfg,
-                                          graph=graph)
+                                          graph=graph, excluded=excluded)
+                from tracked_planes import recover_tracked_planes
+                recover_tracked_planes(xyz, colors, normals, depths, poses, intrinsics, frame_ids,
+                                       track_masks, cache, images, transfers, surfaces, sam2_cfg,
+                                       excluded=excluded, objects=objects)
+                if ground is not None:
+                    from ground_plane import remove_residual_ground
+                    remove_residual_ground(ground, xyz, colors, normals, frame_ids, centers, cache, skipped)
                 export_regions(cache,frame_ids,xyz,track_masks)
     if not xyz or not any(len(p) for p in xyz):
         raise ValueError("GoMVS: no masked surface passed multi-direction depth verification")

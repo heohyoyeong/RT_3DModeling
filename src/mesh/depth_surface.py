@@ -37,7 +37,7 @@ def source_rows(fusion, frames, count):
     return dict(zip(ids, np.split(order, starts[1:])))
 
 
-def supported_detail(base, left, right, mask, camera, pose, tree):
+def supported_detail(base, left, right, mask, camera, pose, tree, ground=None):
     # Keep measured depths after fusion. Extra samples require two independent
     # stereo baselines and proximity to the retained 3D surface.
     agree = (abs(left-right) <= .018*np.minimum(left,right))
@@ -50,6 +50,8 @@ def supported_detail(base, left, right, mask, camera, pose, tree):
     radius = 6*z / np.sqrt(camera[0,0]*camera[1,1])
     distance = tree.query(world, distance_upper_bound=float(radius.max()),workers=4)[0]
     use = distance <= radius
+    if ground:
+        use &= abs(world @ ground["normal"] - ground["offset"]) > ground["tolerance"]
     base[y[use],x[use]] = z[use]
     return int(use.sum())
 
@@ -109,7 +111,7 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
             other = partners(frame,poses,training,camera,(w,h),median)
             if other:
                 a,b = [pair_depth((rgb,mask),load(j),camera,pose,poses[j],near*.8) for j in other]
-                added = supported_detail(base,a,b,mask,camera,pose,tree)
+                added = supported_detail(base,a,b,mask,camera,pose,tree,record.get("ground_plane"))
         counts[frame] = dict(base_pixels=n_base,stereo_pixels=added,source_frames=other)
         if not np.any(base):
             continue

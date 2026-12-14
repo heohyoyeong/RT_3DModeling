@@ -463,7 +463,7 @@ def choose_depth(i, baseline, eligible, donors, labels, gray, poses, cameras, ce
 
 
 def refine_depths(depths, primary, final_stage, track_masks, objects, cameras, poses,
-                  images, source, cache, plane_intervals, verification=None):
+                  images, source, cache, plane_intervals, verification=None, excluded=None):
     labels = {i: t.core for i, t in track_masks.items()}
     gray = {i: cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY) for i,rgb in images.items()}
     centers = {i: -pose[:,:3].T @ pose[:,3] for i, pose in poses.items()}
@@ -474,8 +474,11 @@ def refine_depths(depths, primary, final_stage, track_masks, objects, cameras, p
     folder.mkdir(exist_ok=True)
     transfers, counts = {}, {}
     for i, depth in depths.items():
+        eligible = final_stage[i] | primary[i]
+        if excluded:
+            eligible &= ~excluded[i]
         changed, z, normal, stats = choose_depth(
-            i, depth, final_stage[i] | primary[i], donors, labels, gray, poses, cameras, centers, folder,
+            i, depth, eligible, donors, labels, gray, poses, cameras, centers, folder,
             verification, surfaces, track_masks)
         # Donor maps were frozen before this loop. A replacement never votes for another.
         depth[changed] = z
