@@ -510,7 +510,8 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     regional = opts.get("regional_depth", False)
     # Far scene features have less parallax than close objects. Still require
     # three actual observations and a triangulation baseline.
-    supported = supported_tracks(graph, objects, poses)
+    metric = opts.get("metric_scene", False)
+    supported = supported_tracks(graph, objects, poses, min_angle=3 if metric else 15)
     shared = list({k:p for i in graph for k,p in objects[i].items() if k in supported}.values())
     far_tracks = supported_tracks(graph, objects, poses, min_angle=3) if regional else set()
     baseline, distant, far_tested = {}, {}, {}
@@ -519,7 +520,11 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     final_stage = {}
     for index, (i, sources) in enumerate(graph.items(), 1):
         ids = [i,*sources]
-        lo, hi = depth_bounds(objects[i], poses[i], supported, shared)
+        if metric:
+            from metric_scene import capture_bounds
+            lo, hi = capture_bounds(objects[i], poses[i], supported, opts["scene_depth_limit_m"])
+        else:
+            lo, hi = depth_bounds(objects[i], poses[i], supported, shared)
         plans = [(lo, hi, lo, hi, None, None)]
         rgb = torch.stack([tensor_image(images[j],device) for j in ids])[None]
         normal = torch.from_numpy(np.load(cache/f"{i:06d}_normal.npy")).to(device)[None]
@@ -562,6 +567,10 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
         write_image(cache/f"{i:06d}_confidence.png", (np.nan_to_num(conf).clip(0,1)*255).astype(np.uint8))
         print(f"[GoMVS] {index}/{len(graph)} frame {i}: 신뢰도 통과 {photo.sum():,}/{in_range.sum():,}", flush=True)
     edges = region_paths = None
+    if metric:
+        from metric_scene import fuse_capture
+        return fuse_capture(depths, reference_masks, final_stage, images, poses, intrinsics, graph,
+                            cache, cache, objects, opts["scene_depth_limit_m"])
     if regional:
         from multiview_boundaries import confirmed_boundaries
         edges, region_paths = confirmed_boundaries(images,depths,final_stage,objects,poses,intrinsics,opts,cache)
@@ -589,6 +598,10 @@ def fuse_cached(graph, poses, K, shape, load, opts, source, cache, objects):
             final_stage[i] = valid & (scores[2] > thresholds[2]) & np.isfinite(scores).all(axis=0)
     print(f"[GoMVS] 깊이·법선 캐시 재사용: {source.name}, {len(graph)}시점", flush=True)
     edges = region_paths = None
+    if opts.get("metric_scene"):
+        from metric_scene import fuse_capture
+        return fuse_capture(depths, reference_masks, final_stage, images, poses, intrinsics, graph,
+                            source, cache, objects, opts["scene_depth_limit_m"])
     if opts.get("regional_depth"):
         from multiview_boundaries import confirmed_boundaries
         edges, region_paths = confirmed_boundaries(images,depths,final_stage,objects,poses,intrinsics,opts,cache)

@@ -1,15 +1,31 @@
 {
-  "input_video": "../input/complex.mp4",
-  "output_dir": "../output/complex",
+  "input_video": "../input/session_20261215_134317/video.mp4",
+  "output_dir": "../output/session_20261215_134317",
+  "multi_session": {
+    "enabled": true,
+    "sessions": [
+      "session_20261215_100332",
+      "session_20261215_110322",
+      "session_20261215_134317"
+    ],
+    "reuse_existing": true,
+    "output_dir": "../output/merged",
+    "remove_disconnected": true,
+    "surface_completion": {
+      "enabled": true,
+      "grid_m": 0.035,
+      "max_span_m": 2.6
+    }
+  },
   "run_stages": {
-    "segmentation": false,
-    "camera_registration": false,
+    "segmentation": true,
+    "camera_registration": true,
     "pointcloud": true,
-    "mesh": false
+    "mesh": true
   },
   "segmentation": {
     "selection_mode": "full_scene",
-    "auto_tracking": true,
+    "auto_tracking": false,
     "review_frames": [
       600,
       624
@@ -29,11 +45,13 @@
     "backend": "video_sfm",
     "anchor_step": 12,
     "max_side": 800,
-    "neighbor_anchors": 4,
+    "neighbor_anchors": 7,
+    "use_capture_sensors": true,
     "cross_view_min_points": 10,
     "cross_view_min_inside_fraction": 0.5
   },
   "viewer": {
+    "merged_run": "latest",
     "point_size": 2.5,
     "background_color": [
       0.1,
@@ -50,12 +68,13 @@
       0.3,
       0.3
     ],
-    "max_image_size": 512,
+    "max_image_size": 640,
+    "scene_depth_limit_m": 14.0,
     "source_views": 4,
     "gpu_index": 0,
-    "validation_stride": 17,
+    "validation_stride": 117,
     "sam2_fusion": {
-      "enabled": true,
+      "enabled": false,
       "depth_margin": 0.05,
       "support_tolerance": 0.02,
       "interior_depth_spread": 0.04,
@@ -71,8 +90,5 @@
       "region_min_conflicts": 2,
       "region_min_independent_views": 2
     }
-  },
-  "mesh": {
-    "depth": 9
   }
 }

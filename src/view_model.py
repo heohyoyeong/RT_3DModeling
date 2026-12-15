@@ -1,9 +1,34 @@
 """View the current reconstruction. Press 1 for the point cloud or 2 for the mesh."""
 import json
+from pathlib import Path
 
 import open3d as o3d
 
-from common.data_io import settings
+from common.data_io import merged_root, session_names, settings
+
+
+def merged_model(cfg):
+    names = session_names(cfg)
+    if not names:
+        return None
+    root = merged_root(cfg)
+    run = cfg.get("viewer", {}).get("merged_run", "latest")
+    if run == "latest":
+        markers = sorted(root.glob("*/result.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    elif isinstance(run, str) and run and Path(run).name == run and run not in (".", ".."):
+        markers = [root / run / "result.json"]
+    else:
+        raise ValueError("viewer.merged_run에 latest 또는 통합 결과 폴더 이름을 지정하세요.")
+    for marker in markers:
+        try:
+            report = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (report.get("status") == "complete" and report.get("alignment", {}).get("sessions") == names
+                and (marker.parent / "surface_points.ply").is_file()
+                and (marker.parent / "surface.ply").is_file()):
+            return marker.parent
+    raise FileNotFoundError(f"설정한 촬영 목록에 맞는 통합 결과가 없습니다. {root} / {run}")
 
 
 def latest_mesh(output):
@@ -26,7 +51,12 @@ def latest_mesh(output):
 def main():
     cfg, output = settings()
     options = cfg.get("viewer", {})
-    path = output / "pointcloud" / "object_points.ply"
+    merged = merged_model(cfg)
+    if merged:
+        print(f"[통합 모델] {merged}", flush=True)
+        path = merged/"surface_points.ply"
+    else:
+        path = output / "pointcloud" / "object_points.ply"
     cloud = o3d.io.read_point_cloud(str(path))
     if cloud.is_empty():
         raise ValueError(f"점군을 열 수 없습니다: {path}")
@@ -48,7 +78,7 @@ def main():
         nonlocal mesh
         if mesh is None:
             try:
-                surface = latest_mesh(output)
+                surface = merged/"surface.ply" if merged else latest_mesh(output)
                 candidate = o3d.io.read_triangle_mesh(str(surface))
                 if not candidate.has_triangles():
                     raise ValueError(f"삼각형이 없는 메시입니다: {surface}")

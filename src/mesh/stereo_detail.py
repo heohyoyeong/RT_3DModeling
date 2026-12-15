@@ -37,7 +37,7 @@ def partners(frame, poses, training, camera, size, depth):
 
 def pair_depth(left, right, camera, ref_pose, src_pose, nearest):
     """Return optical-axis Z on the original left raster. Invalid matches stay zero."""
-    rgb, mask = left
+    mask = left[1]
     h, w = mask.shape
     size = (w, h)
     rotation = src_pose[:, :3] @ ref_pose[:, :3].T

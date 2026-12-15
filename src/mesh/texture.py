@@ -103,7 +103,7 @@ def corrected_photo(rgb, mask, samples):
     return rgb[near[0], near[1]]
 
 
-def save_textured_mesh(mesh, poses, K, views, load, destination):
+def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
     vertices = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.triangles)
     normals = np.asarray(mesh.vertex_normals)
@@ -180,6 +180,9 @@ def save_textured_mesh(mesh, poses, K, views, load, destination):
                 doubleSided=True)
             part.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
         model.add_geometry(part, geom_name=f"frame_{i}")
+    if z_up:
+        # glTF viewers use +Y for up. Keep the PLY and camera data Z-up.
+        model.apply_transform(trimesh.transformations.rotation_matrix(-np.pi/2, [1,0,0]))
     payload = model.export(file_type="glb")
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
         path = Path(tmp.name)

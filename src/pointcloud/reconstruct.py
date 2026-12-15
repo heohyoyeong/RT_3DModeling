@@ -75,14 +75,18 @@ def main():
     depth_workspace = key_run
     # Fusion policy is not a depth-network input; keep it out of the cache signature.
     full_scene = signature.get("selection_mode") == "full_scene"
-    region_policy = POLICY if full_scene else None
+    metric = signature.get("depth_policy") == "metric_capture_multiview_v1"
+    region_policy = POLICY if full_scene and not metric else None
     reuse = reuse and previous.get("region_guidance") == region_policy
-    decision_policy = DEPTH_POLICY if full_scene else None
+    decision_policy = signature["depth_policy"] if metric else (DEPTH_POLICY if full_scene else None)
     reuse = reuse and previous.get("depth_policy") == decision_policy
-    opts = dict(opts, verify_fused_rescue=full_scene, regional_depth=full_scene,
+    opts = dict(opts, verify_fused_rescue=full_scene, regional_depth=full_scene and not metric,
+                metric_scene=metric,
                 region_model=signature["region_model"])
     from sam2_fusion import options as fusion_options, init_audit
     fusion_cfg = fusion_options(opts.get("sam2_fusion"))
+    if metric and fusion_cfg["enabled"]:
+        raise ValueError("Disable scene_depth_limit_m for SAM2 tracking fusion")
     audit_dir = init_audit(cache, "pending", fusion_cfg)
     print(f"[SAM2 audit] {audit_dir}", flush=True)
     tracking = None
@@ -140,6 +144,9 @@ def main():
         cloud, stats = region.crop_cloud(cloud)
         filtering = {"scene_crop": stats}
         print(f"[3D 범위] 외부 {stats['outside_box']:,}점 / 바닥 {stats['floor_points']:,}점 제외", flush=True)
+    elif metric:
+        filtering = {"selection_mode": "full_scene", "verified_depths": "verified",
+                     "scene_depth_limit_m": opts["scene_depth_limit_m"]}
     else:
         filtering = {"selection_mode": "full_scene",
                      "region_boundaries": f"depth_cache/{key_run}/region_boundaries",

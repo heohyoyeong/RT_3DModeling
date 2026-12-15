@@ -2,10 +2,81 @@
 
 일반 RGB 동영상에서 카메라 위치와 자세를 추정하고, 다중 시점 깊이 및 표면 관측을 융합하여 RGB Point Cloud, Triangle Mesh 및 Texture Mesh(GLB)를 생성하는 3D 복원 파이프라인이다.
 
-- 현재 기본 입력: `input/complex.mp4` (전체 장면 복원)
+- 실행 대상과 처리 단계는 `src/config.json`에서 지정한다. 단일 영상은 `input_video`, 여러 촬영을 통합할 때는 `multi_session.sessions`를 사용한다.
 - 처리 방식: 저장된 영상 기반 오프라인 복원. 실시간 성능은 아직 검증하지 않았다.
 - 설계 원칙: 객체 이름, 크기, Track ID 및 수직 방향을 하드코딩하지 않고, 영상과 다중 시점 관측 근거를 이용한다.
 - Point Cloud와 Mesh 단계를 독립적으로 실행할 수 있다. Mesh는 단순히 점군에 Poisson을 적용하는 방식이 아니라, 저장된 깊이 관측 및 카메라 정보를 다시 사용한다.
+
+### Android 센서 동시 촬영
+
+이 프로젝트는 [RT3DCaptureAndroid](https://github.com/heohyoyeong/RT3DCaptureAndroid) 앱이 생성한 영상과 센서 기록을 기본 입력으로 사용한다. 입력 형식이나 시간 동기화를 변경할 때는 해당 세션을 촬영한 앱 버전의 기록 방식을 확인한다.
+
+앱이 생성한 폴더를 `input` 밑에 둔다. 한 번의 촬영만 처리할 때는 `multi_session.enabled`를 `false`로 두고 `input_video`를 해당 폴더의 `video.mp4`로 지정한다. 세션마다 별도 `output_dir`을 사용한다. 네 단계를 켠 상태로 IDE에서 `src/main.py`를 실행한다.
+
+- `session_metadata.json`의 카메라 보정값과 REALTIME 시계를 사용한다. `video_frames.csv`의 순서와 노출 시각을 `mp4_frame_pts.csv`와 대조한다.
+- `registration.use_capture_sensors`를 켜면 `imu_gyro.csv`로 키프레임 간격과 광류 초깃값을 정한다. 영상 특징점, `imu_accel.csv`의 속도 변화, `imu_rotation.csv`의 중력 방향, `gps.csv`의 수평 경로, `barometer.csv`의 높이 변화를 함께 최적화한다.
+- 전체 장면에서 `pointcloud.scene_depth_limit_m`을 지정하면 이 거리까지의 깊이를 추정한다. `segmentation.auto_tracking`과 `pointcloud.sam2_fusion.enabled`는 끈다. 시차가 있는 두 개 이상의 다른 시점에서 확인한 깊이를 `verified`에 저장하고 TSDF에 통합한다. 계단과 바닥도 복원 대상이다.
+- `camera_registration/sensor_alignment.json`은 센서와 복원 경로 간의 잔차를 기록한다. 크기는 미터 단위 추정값이며 별도 실측 검증이 필요하다. 첫 카메라를 원점으로 두고 PLY에는 위쪽을 +Z로, GLB에는 +Y로 저장한다.
+
+기존 영상만 사용할 때는 `use_capture_sensors`를 끄고 `scene_depth_limit_m`을 제거한다. 기존 전체 장면의 영역 추적을 사용하려면 위 두 추적 옵션을 켠다.
+
+카메라 기록과 MP4 PTS 개수가 다르면 시작 시각 기준 경과 시간을 2ms 허용 범위로 대조한다. 짧은 쪽의 기록이 모두 순서대로 대응될 때만 남는 항목을 제외한다. `segmentation/frames.json`의 `sync`에 제외 내역과 최대 시각 차이를, 각 프레임에 원본 `source_frame`과 `camera_frame` 번호를 저장한다. 시각 대응이 모호하거나 실제 디코딩 수가 PTS 수와 다르면 처리를 중단한다.
+
+### 같은 장소를 여러 번 촬영한 세션 통합
+
+각 촬영을 `input/<세션 이름>`에 넣는다. `src/config.json`의 `multi_session.sessions`에 두 개 이상의 폴더 이름을 적고 IDE에서 `src/main.py`를 실행한다. 실행 인자는 필요 없다.
+
+```json
+{
+  "multi_session": {
+    "enabled": true,
+    "sessions": ["session_20261215_100332", "session_20261215_110322"],
+    "reuse_existing": true,
+    "output_dir": "../output/merged",
+    "remove_disconnected": true,
+    "surface_completion": {
+      "enabled": true,
+      "grid_m": 0.035,
+      "max_span_m": 2.6
+    }
+  }
+}
+```
+
+- 새 촬영을 추가할 때는 `sessions` 목록만 수정한다. 첫 번째 촬영을 통합 좌표계의 기준으로 사용한다.
+- 각 촬영의 중간 결과는 `output/<세션 이름>`에 저장한다. `reuse_existing`이 켜져 있으면 영상, 등록 설정, 파일과 깊이 캐시가 일치하는 촬영의 전처리를 건너뛴다. 끄면 각 촬영마다 활성화된 단계를 실행한다.
+- `run_stages`의 앞 세 단계는 촬영별로 실행한다. `mesh`가 켜져 있으면 마지막에 통합 메시를 한 번 만든다. 처음 처리할 때는 네 단계를 모두 켠다.
+- `multi_session.enabled`가 꺼져 있거나 항목이 없으면 기존 단일 영상 설정인 `input_video`와 `output_dir`을 사용한다.
+
+각 세션의 GPS와 카메라 방향으로 비교할 사진을 좁힌다. 양방향 특징점 대응과 3D 재투영으로 같은 구조를 확인하고, 촬영 경로의 누적 오차를 보정한 뒤 깊이 표면을 맞춘다. 서로 다른 카메라 위치에서 확인한 대응점과 별도 검증용 대응점으로 모든 세션이 연결되어야 통합한다. 같은 장소라도 공통으로 찍힌 구조가 적거나 GPS 기록이 부족하면 중단될 수 있다.
+
+통합 결과는 `multi_session.output_dir` 아래 실행별 폴더에 저장한다. 기본 위치는 `output/merged/<실행 이름>/`이다. 실행 중 설정 파일을 수정하지 않는다.
+
+- `surface_textured.glb`에 사진 텍스처를 입힌다. `surface.ply`와 `surface_points.ply`에는 각각 색상 메시와 단순화 전 표면 점군을 저장한다.
+- `alignment.json`의 `gps_only`와 `aligned`는 보정에 쓰지 않은 대응점의 3D 거리 차이를 미터로 표시한다. 실제 측량 오차는 별도 확인이 필요하다.
+- `alignment.npz`는 각 시점의 위치, 회전 보정, 배율 및 원본 프레임 번호를 저장한다. `result.json`에서 사용한 세션과 텍스처 출처를 확인한다.
+
+IDE에서 `src/view_model.py`를 실행하면 같은 촬영 목록과 순서로 완성한 최신 모델이 열린다. `viewer.merged_run`은 기본값이 `"latest"`이며, 이전 결과를 보려면 실행 폴더 이름으로 바꾼다. 키 1은 점군, 키 2는 메시를 표시한다.
+
+#### 통합 메시 자동 복원
+
+`multi_session.surface_completion.enabled`를 켜면 [surface_completion.py](src/mesh/surface_completion.py)가 통합 메시를 만든 직후, 사진 텍스처를 입히기 전에 실행된다. 단일 영상 처리에는 적용되지 않는다.
+
+1. 수직면의 방향을 이용해 장면의 주축을 추정하고 12개 방향으로 구멍 양쪽의 높이를 비교한다. 계단에서는 높이가 일정한 방향을 우선한다. 관측이 드문 곳은 비슷한 높이의 주변 표면을 사용한다.
+2. 등록된 사진 및 깊이 지도와 대조한다. 여러 시점에서 더 먼 표면이 관측된 곳은 빈 공간일 가능성이 높아 후보에서 제외한다.
+3. 기존 메시의 열린 가장자리에 연결되는 면을 추가한다. 수직면을 포함한 작은 틈은 경계가 거의 평면이고 깊이 관측이 뒷받침될 때 닫는다.
+
+`grid_m`는 후보점 간격이고 `max_span_m`는 보간에 사용할 관측점 사이의 최대 거리다. 단위는 미터다. 간격을 줄이면 메모리와 처리 시간이 늘고, 최대 거리를 늘리면 별도 구조가 잘못 연결될 수 있다.
+
+추가된 표면은 주변 관측에서 추정한 형상이다. 식물이나 가려진 물체를 복제하지 않으며 구멍이 남을 수 있다. 뷰어에서 1번은 깊이 관측에서 얻은 점군, 2번은 복원한 메시를 보여준다.
+
+#### 통합 모델의 분리된 조각 제거
+
+`multi_session.remove_disconnected`를 켜면 표면 복원이 끝난 뒤 변을 공유하는 삼각형을 묶어 표면적이 가장 큰 한 덩어리만 남긴다. 복원 기능이 꺼져 있어도 동작한다. 이 단계에서 남은 메시로 PLY와 텍스처 GLB를 생성한다. 점군에서도 가장 가까운 삼각형이 제거됐거나 그 거리가 한 복셀을 초과하는 점을 제외한다.
+
+스캔이 끊겨 본체에 연결되지 않은 가구, 식물, 별도 건물도 제거될 수 있다. 그런 물체를 보존하려면 이 옵션을 `false`로 설정한다. 이전 결과는 실행별 폴더에 남아 있다.
+
+`geometry.json`의 `surface_completion`에는 정리 전 복원 통계가 기록된다. 정리 후에는 `connectivity.kept_original_faces`개의 원래 면에 이어 `kept_added_faces`개의 복원 면이 저장된다. `removed_components`, `removed_faces`, `removed_points`는 각각 제거한 덩어리, 삼각형, 점의 개수다.
 
 ## 1. 전체 처리 프로세스
 
@@ -13,9 +84,13 @@
 flowchart TD
     A[RGB Video] --> B[1. Segmentation / SAM2.1]
     B --> C[2. Camera Registration / PyCOLMAP]
+    S[Android IMU / GPS / Barometer] --> C
     B --> D[3. Point Cloud Reconstruction]
     C --> D
     D --> D1[Omnidata V2 Normal + GoMVS Depth]
+    D1 --> F[Sensor session / Verified depths]
+    F --> P
+    F --> E1
     D1 --> D2[Track-aware Depth Refinement]
     D2 --> D3[Multiview Fusion / Visibility Validation]
     D3 --> D4[Supported Patch Recovery]
@@ -180,7 +255,7 @@ Open3D `ScalableTSDFVolume`으로 RGB-D 관측을 통합하고 Triangle Mesh를 
 - 추출 면 수가 1,200,000을 초과하면 Quadric Decimation을 적용하여 1,200,000면을 목표로 단순화한다. 경계 가중치는 4이다.
 - Vertex Normal을 계산한다.
 
-Voxel 크기는 SfM 좌표계에 맞춰 자동 결정되며 고정된 실제 m 단위가 아니다. 현재 설정 파일의 `mesh.depth: 9`는 이전 Poisson 방식의 설정이며 현재 TSDF 진입 경로에서 사용되지 않는다.
+일반 영상의 Voxel 크기는 SfM 좌표계에 맞춰 자동 결정된다.
 
 #### 4.4 Multiview Gap Repair
 
@@ -222,39 +297,38 @@ TSDF 단순화 이후 보완 면이 추가되므로 최종 삼각형 수는 1,20
 ```text
 RT_3DModeling/
 ├── input/
-│   ├── Chair.mp4
-│   ├── complex.mp4
+│   ├── session_<촬영 시각>/     # 영상과 센서 기록
 │   └── weights/                 # 별도 준비
 │       ├── gomvs_tnt.ckpt
 │       └── omnidata_dpt_normal_v2.ckpt
 ├── requirements.txt
-├── src/
-│   ├── main.py
-│   ├── config.json
-│   ├── view_model.py
-│   ├── common/
-│   ├── segmentation/
-│   ├── camera_registration/
-│   ├── pointcloud/
-│   │   ├── reconstruct.py
-│   │   ├── gomvs_backend.py
-│   │   ├── tracked_depth.py
-│   │   ├── track_surfaces.py
-│   │   ├── surface_photos.py
-│   │   ├── sam2_fusion.py
-│   │   ├── supported_patch.py
-│   │   ├── visibility_pruning.py
-│   │   ├── GoMVS/
-│   │   ├── omnidata/
-│   │   └── omnidata_timm/
-│   └── mesh/
-│       ├── generate.py
-│       ├── depth_surface.py
-│       ├── stereo_detail.py
-│       ├── observed_surface.py
-│       └── texture.py
-└── tests/
-    └── test_supported_patch.py
+└── src/
+    ├── main.py
+    ├── merge_sessions.py
+    ├── config.json
+    ├── view_model.py
+    ├── common/
+    ├── segmentation/
+    ├── camera_registration/
+    ├── pointcloud/
+    │   ├── reconstruct.py
+    │   ├── gomvs_backend.py
+    │   ├── metric_scene.py
+    │   ├── tracked_depth.py
+    │   ├── track_surfaces.py
+    │   ├── surface_photos.py
+    │   ├── sam2_fusion.py
+    │   ├── supported_patch.py
+    │   ├── visibility_pruning.py
+    │   ├── GoMVS/
+    │   ├── omnidata/
+    │   └── omnidata_timm/
+    └── mesh/
+        ├── generate.py
+        ├── depth_surface.py
+        ├── stereo_detail.py
+        ├── observed_surface.py
+        └── texture.py
 ```
 
 ## 4. 실행 환경 및 실행 방법
@@ -268,10 +342,11 @@ python -m pip install -r requirements.txt
 python src/main.py
 ```
 
-`src/config.json`의 input_video와 output_dir은 `src/` 기준 상대 경로이다. 현재 기본 설정은 다음과 같다.
+`src/config.json`의 input_video와 output_dir은 `src/` 기준 상대 경로이다. 단일 영상 처리 설정 예시는 다음과 같다.
 
 ```json
 {
+  "multi_session": {"enabled": false},
   "input_video": "../input/complex.mp4",
   "output_dir": "../output/complex",
   "run_stages": {
@@ -288,7 +363,7 @@ python src/main.py
 | 실행 목적 | segmentation | camera_registration | pointcloud | mesh |
 |---|---|---|---|---|
 | 최초 전체 실행 | true | true | true | true |
-| Point Cloud 개선 반복 (기본) | false | false | true | false |
+| Point Cloud 개선 반복 | false | false | true | false |
 | Mesh만 개선 | false | false | false | true |
 | Point Cloud + Mesh | false | false | true | true |
 
@@ -310,26 +385,25 @@ python src/mesh/generate.py
 | 경로 | 현재 기본값 | 역할 |
 |---|---|---|
 | segmentation.selection_mode | full_scene | 전체 장면 |
-| segmentation.auto_tracking | true | 자동 영역 추적 |
+| segmentation.auto_tracking | false | 자동 영역 추적 |
 | segmentation.model_id | facebook/sam2.1-hiera-small | SAM2 모델 |
 | segmentation.max_side | 960 | 추적 해상도 상한 |
 | registration.backend | video_sfm | 카메라 정합 |
 | registration.anchor_step | 12 | Keyframe 간격 |
 | registration.max_side | 800 | 등록 영상 최대 변 길이 |
-| registration.neighbor_anchors | 4 | 순차 매칭 인접 Keyframe 수 |
+| registration.neighbor_anchors | 7 | 순차 매칭 인접 Keyframe 수 |
 | pointcloud.method | GoMVS-3ff3c51-TNT-OmnidataV2 | 깊이 모델 설정 |
-| pointcloud.max_image_size | 512 | 깊이 추론 최대 변 길이 |
+| pointcloud.max_image_size | 640 | 깊이 추론 최대 변 길이 |
 | pointcloud.source_views | 4 | 비교 영상 수 |
 | pointcloud.stage_confidence_thresholds | [0.3, 0.3, 0.3] | 단계별 깊이 신뢰도 |
 | pointcloud.gpu_index | 0 | GPU 인덱스 |
-| pointcloud.validation_stride | 17 | 검증 시점 추출 간격 |
-| mesh.depth | 9 | 이전 Poisson 설정 (현재 경로 미사용) |
+| pointcloud.validation_stride | 117 | 검증 시점 추출 간격 |
 
 `pointcloud.sam2_fusion`의 주요 설정:
 
 | 설정 | 현재 기본값 | 역할 |
 |---|---|---|
-| enabled | true | SAM2 융합 활성화 |
+| enabled | false | SAM2 융합 활성화 |
 | target_track_ids | [] | 전체 영역 대상 |
 | region_strict | true | 엄격한 영역 융합 |
 | region_min_independent_views | 2 | 최소 독립 영역 지지 방향 |
@@ -421,12 +495,6 @@ Mesh는 완료 상태 및 입력 서명/점군 해시가 일치하는 최신 결
 4. Mesh의 `result.json`에서 프레임별 기존/스테레오 추가 픽셀 수, TSDF voxel 크기 및 gap repair 통계를 비교한다.
 5. `comparisons/`의 사진·점군·Mesh 투영 결과를 비교하여 누락, 잘못 연결된 표면 및 깊이 차이를 확인한다.
 6. GLB의 텍스처 적용률(실행 로그의 사진 적용 면 수), 경계 색상, fallback 영역을 확인한다.
-
-국소 평면 연장 제한에 대한 단위 테스트:
-
-```powershell
-python -m unittest discover -s tests
-```
 
 현재 한계:
 

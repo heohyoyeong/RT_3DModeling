@@ -1,14 +1,54 @@
 """Shared data contract. No depth estimation or mesh generation here."""
 import hashlib
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SESSION_ENV = "RT3D_ACTIVE_SESSION"
+
+
+def session_names(cfg):
+    options = cfg.get("multi_session", {})
+    if not isinstance(options, dict) or not isinstance(options.get("enabled", False), bool):
+        raise ValueError("config.json의 multi_session.enabled는 true 또는 false여야 합니다.")
+    if not options.get("enabled"):
+        return []
+    names = options.get("sessions")
+    if not isinstance(names, list) or len(names) < 2:
+        raise ValueError("multi_session.sessions에 촬영 폴더 이름을 두 개 이상 지정하세요.")
+    for name in names:
+        if (not isinstance(name, str) or not name or name != name.strip() or
+                name in (".", "..") or any(c in name for c in "/\\:") or name.endswith(".")):
+            raise ValueError(f"multi_session.sessions에는 폴더 이름만 지정하세요. 잘못된 항목 {name!r}")
+    if len(set(map(str.casefold, names))) != len(names):
+        raise ValueError("multi_session.sessions에 중복된 촬영이 있습니다.")
+    if not isinstance(options.get("reuse_existing", True), bool):
+        raise ValueError("multi_session.reuse_existing은 true 또는 false여야 합니다.")
+    if not isinstance(options.get("remove_disconnected", False), bool):
+        raise ValueError("multi_session.remove_disconnected는 true 또는 false여야 합니다.")
+    return names
+
+
+def merged_root(cfg):
+    return (ROOT / cfg["multi_session"].get("output_dir", "../output/merged")).resolve()
+
+
+def video_identity(video):
+    stat = video.stat()
+    return hashlib.sha256(f"{video}|{stat.st_size}|{stat.st_mtime_ns}|all|1".encode()).hexdigest()
 
 
 def settings():
     cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8-sig"))
+    # Only child stages receive the active session. Never rewrite the user's config.
+    name = os.environ.get(SESSION_ENV)
+    if name:
+        if name not in session_names(cfg):
+            raise ValueError(f"통합 설정에 없는 촬영입니다. {name}")
+        cfg["input_video"] = f"../input/{name}/video.mp4"
+        cfg["output_dir"] = f"../output/{name}"
     return cfg, (ROOT / cfg["output_dir"]).resolve()
 
 
@@ -96,4 +136,9 @@ def input_signature(frames,masks,key,registration,shape,cfg):
     elif not masks:
         signature["selection_mode"] = "full_scene"
         signature["depth_policy"] = "frame_bounds_with_verified_far_v1"
+        if cfg["pointcloud"].get("scene_depth_limit_m"):
+            import numpy as np
+            with np.load(registration) as data:
+                if "capture_alignment" in data:
+                    signature["depth_policy"] = "metric_capture_multiview_v1"
     return signature

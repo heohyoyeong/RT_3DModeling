@@ -17,6 +17,7 @@ from texture import save_textured_mesh
 
 BASE_METHOD = "OpenCV multibaseline stereo + Open3D scalable TSDF v1"
 METHOD = BASE_METHOD + " + multiview gap repair v1"
+CAPTURE_METHOD = "Sensor-scaled GoMVS + verified depth TSDF v1"
 
 
 def cloud_view(xyz, colors, pose, K, shape):
@@ -115,12 +116,28 @@ def separated_views(poses, center, excluded):
     return selected
 
 
+def route_views(frames, poses):
+    """Cover both forward translation and pans around a fixed position."""
+    keep = []
+    for i in frames:
+        pose = poses[i]
+        center = -pose[:,:3].T @ pose[:,3]
+        if not keep or np.linalg.norm(center-last) >= .65 or pose[2,:3]@axis < np.cos(np.deg2rad(14)):
+            keep.append(i)
+            last, axis = center, pose[2,:3]
+    if keep and keep[-1] != frames[-1]:
+        keep.append(frames[-1])
+    return keep
+
+
 def main():
     cfg, output = settings()
     frames, masks, key, reg, poses, K, _, shape, _, _, load = load_context(output)
     folder = output / "pointcloud"
     cache = folder / "depth_cache"
     record = json.loads((cache / "manifest.json").read_text(encoding="utf-8"))
+    capture = bool(record.get("verified_depths"))
+    method = CAPTURE_METHOD if capture else METHOD
     cloud_path = folder / "object_points.ply"
     signature = input_signature(frames, masks, key, reg, shape, cfg)
     cloud_hash = sha256(cloud_path)
@@ -137,11 +154,11 @@ def main():
             continue
         if previous.get("method") == BASE_METHOD and base_marker is None:
             base_marker = marker
-        if previous.get("method") == METHOD:
+        if previous.get("method") == method:
             textured = marker.parent / "surface_textured.glb"
             if not textured.is_file():
                 mesh = o3d.io.read_triangle_mesh(str(marker.parent / "surface.ply"))
-                save_textured_mesh(mesh, poses, K, previous["texture_frames"], load, textured)
+                save_textured_mesh(mesh, poses, K, previous["texture_frames"], load, textured, z_up=capture)
             print(f"[메시] 기존 결과: {marker.parent}", flush=True)
             return
 
@@ -155,10 +172,11 @@ def main():
         print(f"[메시] 저장된 깊이 메시 재사용: {base_marker.parent.name}",flush=True)
     fusion = cache / record["workspace"]
     depths = cache / record.get("depth_workspace", record["workspace"])
-    patch, repair = observed_mesh(cloud, fusion/"sam2_fusion"/"point_regions.npz",
-                                  depths, poses, fused_root=fusion, base_mesh=mesh)
-    mesh, repair["joined_vertices"] = join_surface(mesh, patch, stats["voxel_size"])
-    stats["gap_repair"] = repair
+    if not capture:
+        patch, repair = observed_mesh(cloud, fusion/"sam2_fusion"/"point_regions.npz",
+                                      depths, poses, fused_root=fusion, base_mesh=mesh)
+        mesh, repair["joined_vertices"] = join_surface(mesh, patch, stats["voxel_size"])
+        stats["gap_repair"] = repair
     if not mesh.has_triangles() or not mesh.has_vertex_colors():
         raise ValueError("여러 시점에서 지지된 색상 삼각형이 없습니다.")
     dest = mesh_dir / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -170,9 +188,11 @@ def main():
     held = record["held_out"]
     indices = held or record["anchors"][::cfg["pointcloud"]["validation_stride"]]
     compare(dest / "comparisons", mesh, cloud, indices, poses, K, shape, load)
-    views = separated_views(poses, np.median(np.asarray(cloud.points), axis=0), held)
-    save_textured_mesh(mesh, poses, K, views, load, dest / "surface_textured.glb")
-    result = dict(status="complete", method=METHOD, input_signature=signature,
+    views = (route_views(record["anchors"],poses) if capture else
+             separated_views(poses, np.median(np.asarray(cloud.points), axis=0), held))
+    print(f"[텍스처] {len(views)} views",flush=True)
+    save_textured_mesh(mesh, poses, K, views, load, dest / "surface_textured.glb", z_up=capture)
+    result = dict(status="complete", method=method, input_signature=signature,
                   pointcloud_sha256=cloud_hash, pointcloud_workspace=record["workspace"],
                   comparison_frames=indices, independent_of_mvs=bool(held), texture_frames=views,
                   triangles=len(mesh.triangles), observations=stats)

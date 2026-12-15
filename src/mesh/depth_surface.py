@@ -62,8 +62,9 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
     depth_dir = cache / record.get("depth_workspace", record["workspace"])
     fusion = cache / record["workspace"]
     xyz = np.asarray(cloud.points)
-    rows = source_rows(fusion, frames, len(xyz))
-    tree = cKDTree(xyz)
+    verified = record.get("verified_depths")
+    rows = None if verified else source_rows(fusion, frames, len(xyz))
+    tree = None if verified else cKDTree(xyz)
     training = sorted(set(poses) - set(record.get("held_out", [])))
     h,w = shape
     focal = np.sqrt(camera[0,0]*camera[1,1])
@@ -79,9 +80,13 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
     if not footprints:
         raise ValueError("유효한 깊이 관측이 없습니다.")
     voxel = 1.5 * float(np.median(footprints))
+    if verified:
+        # GPS-scaled walking captures include surfaces several metres away.
+        voxel = float(np.clip(3.5*np.median(footprints), .028, .045))
+    truncation = (3.5 if verified else 2.5)*voxel
     integration = o3d.pipelines.integration
-    volume = integration.ScalableTSDFVolume(voxel_length=voxel,sdf_trunc=2.5*voxel,
-                color_type=integration.TSDFVolumeColorType.RGB8,depth_sampling_stride=1)
+    volume = integration.ScalableTSDFVolume(voxel_length=voxel,sdf_trunc=truncation,
+                color_type=integration.TSDFVolumeColorType.RGB8,depth_sampling_stride=2 if verified else 1)
     intrinsic = o3d.camera.PinholeCameraIntrinsic(w,h,camera[0,0],camera[1,1],camera[0,2],camera[1,2])
     counts = {}
     for frame in frames:
@@ -92,7 +97,11 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
                 raise ValueError(f"카메라 정합과 깊이 좌표 불일치: {frame}")
             passed = data["photo_pass"].astype(bool)
         rgb,mask = load(frame)
-        if rows is not None:
+        if verified:
+            low = np.load(fusion / verified / f"{frame:06d}.npy")
+            if low.shape != depth.shape:
+                raise ValueError(f"Depth resolution mismatch at frame {frame}")
+        elif rows is not None:
             selected = rows.get(frame, np.empty(0,np.int64))
             low = raster_depth(xyz[selected],pose,kc,depth.shape)
         else:
@@ -106,7 +115,7 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
         n_base = int(np.count_nonzero(base))
         added = 0
         other = []
-        if len(valid):
+        if len(valid) and not verified:
             near, median = np.percentile(valid,[1,50])
             other = partners(frame,poses,training,camera,(w,h),median)
             if other:
@@ -129,7 +138,13 @@ def build_mesh(cloud, cache, record, poses, camera, shape, load):
     # Texture selection allocates per-face/per-view buffers. Simplify by
     # collapsing existing edges, retaining boundaries such as narrow strips.
     extracted = len(mesh.triangles)
-    if extracted > 1200000:
+    if verified:
+        labels, sizes, _ = mesh.cluster_connected_triangles()
+        mesh.remove_triangles_by_mask(np.asarray(sizes)[np.asarray(labels)] < 80)
+        mesh.remove_unreferenced_vertices()
+        mesh = mesh.filter_smooth_taubin(number_of_iterations=3,filter_scope=o3d.geometry.FilterScope.Vertex)
+    retained = len(mesh.triangles)
+    if retained > 1200000:
         mesh = mesh.simplify_quadric_decimation(1200000, boundary_weight=4.)
     mesh.compute_vertex_normals()
-    return mesh, dict(voxel_size=voxel,truncation=2.5*voxel,extracted_faces=extracted,views=counts)
+    return mesh, dict(voxel_size=voxel,truncation=truncation,extracted_faces=extracted,views=counts)

@@ -4,7 +4,6 @@ No object class, world up, or object dimensions are assumed.
 """
 import json
 import colorsys
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -52,7 +51,7 @@ class TrackMasks:
     def outside_track(self, labels, x, y, margin):
         """Only a present, nonempty track can contradict its projected location."""
         outside = np.zeros(len(x), bool)
-        h,w = self.core.shape
+        w = self.core.shape[1]
         for label in np.unique(labels[labels >= 0]):
             if int(label) not in self.index or not self.bits[self.index[int(label)]].any():
                 continue
