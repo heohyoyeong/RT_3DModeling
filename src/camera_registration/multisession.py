@@ -268,42 +268,55 @@ def fit(walks, matches, iterations=17, surfaces=None):
     i = cuts[matches[:,0].astype(int)]+matches[:,2].astype(int)
     j = cuts[matches[:,1].astype(int)]+matches[:,3].astype(int)
     x,y = matches[:,6:9]-old[i],matches[:,9:12]-old[j]
-    def jac(index,v):
+    def jac(index,v,s_corr=None):
+        s_col = v if s_corr is None else (v - s_corr)
         return np.concatenate([np.broadcast_to(np.eye(3),(len(index),3,3)),
-                               -cross_matrix(v),v[:,:,None]],axis=2)
+                               -cross_matrix(v),s_col[:,:,None]],axis=2)
     def matrix(idx,blocks):
         cols = (idx[:,None,None]*7+np.arange(7)).repeat(3,axis=1)
         return sparse.csr_matrix((blocks.ravel(),cols.ravel(),np.arange(0,blocks.size+1,7)),
                                  shape=(3*len(idx),7*n))
-    # Relative rotation/scale priors and broad, gravity-aligned GPS position priors.
+    # Relative rotation/scale priors, broad GPS position priors, and a global mean log-scale anchor.
     diff = sparse.coo_matrix((np.tile([-1.,1.],len(prev)),
             (np.arange(len(prev)).repeat(2),np.column_stack([prev,nxt]).ravel())),shape=(len(prev),n))
+    mean_scale = sparse.csr_matrix(
+        (np.full(n, 1.0 / (np.sqrt(n) * 0.01)), (np.zeros(n, int), np.arange(n) * 7 + 6)),
+        shape=(1, 7 * n),
+    )
     regular = sparse.vstack([sparse.kron(sparse.eye(n),sparse.diags(1/np.array(
             [3.,3.,.38,.035,.035,.17,.15]))),
-            sparse.kron(diff,sparse.diags([0.,0.,0.,320.,320.,160.,80.]))]).tocsr()
+            sparse.kron(diff,sparse.diags([0.,0.,0.,320.,320.,160.,80.])),
+            mean_scale]).tocsr()
     delta = (old[nxt]-old[prev])*.5
     capacity = np.minimum(1.,matches[:,12]/3.)**.5
-    for it in range(iterations+(14 if surfaces else 0)):
+    for it in range(iterations+(16 if surfaces else 0)):
         a,b = move(i,x),move(j,y)
-        error = pos[i]+a-pos[j]-b
-        sigma = np.maximum(.035,.012*(np.linalg.norm(a,axis=1)+np.linalg.norm(b,axis=1)))
+        sbar = np.sqrt(scale[i]*scale[j])
+        raw_err = pos[i]+a-pos[j]-b
+        error = raw_err / sbar[:,None]
+        sigma = np.maximum(.035,.012*(np.linalg.norm(a,axis=1)+np.linalg.norm(b,axis=1))/sbar)
         radius = max(.16,1.3*.77**it)
         weight = capacity/(sigma*np.sqrt(1.+np.sum(error**2,axis=1)/radius**2))
-        J = (matrix(i,jac(i,a))-matrix(j,jac(j,b))).multiply(weight.repeat(3)[:,None])
+        J = (matrix(i,jac(i,a,0.5*raw_err))-matrix(j,jac(j,b,-0.5*raw_err))).multiply((weight/sbar).repeat(3)[:,None])
         # Transport the measured inter-camera step by the two adjacent corrections.
         da,db = move(prev,delta),move(nxt,delta)
-        local = pos[prev]+da+db-pos[nxt]
-        B = (matrix(prev,jac(prev,da))-matrix(nxt,jac(nxt,-db)))/.009
+        s_step = np.sqrt(scale[prev]*scale[nxt])
+        raw_loc = pos[prev]+da+db-pos[nxt]
+        local = raw_loc / s_step[:,None]
+        B = (matrix(prev,jac(prev,da,0.5*raw_loc))-matrix(nxt,jac(nxt,-db,-0.5*raw_loc))).multiply((1.0/(.009*s_step)).repeat(3)[:,None])
         state = np.column_stack([pos-initial,Rotation.from_matrix(rot).as_rotvec(),np.log(scale)]).ravel()
         matrices = [J,B,regular]
         rhs = np.r_[(error*weight[:,None]).ravel(),local.ravel()/.009,regular@state]
         if surfaces and it>=iterations:
-            gate=max(.16,.65*.89**(it-iterations))
+            gate=max(.14,.65*.88**(it-iterations))
             for l,k,f,g,d,normals in surface_pairs(surfaces,cuts,pos,rot,scale,gate):
-                gap = np.sum(normals*d,axis=1)
-                w = 1/(.10*np.sqrt(1+(gap/(gate*.46))**2))
-                grad = np.concatenate([np.einsum("ni,nij->nj",normals,jac(l,f)),
-                                      -np.einsum("ni,nij->nj",normals,jac(k,g))],axis=1)
+                sb = np.sqrt(scale[l]*scale[k])
+                raw_gap = np.sum(normals*d,axis=1)
+                gap = raw_gap / sb
+                w = 1/(.09*np.sqrt(1+(gap/(gate*.46))**2))
+                gl = np.einsum("ni,nij->nj",normals,jac(l,f,0.5*d))
+                gk = -np.einsum("ni,nij->nj",normals,jac(k,g,-0.5*d))
+                grad = np.concatenate([gl,gk],axis=1) / sb[:,None]
                 cols = (np.column_stack([l,k])[:,:,None]*7+np.arange(7)).ravel()
                 matrices.append(sparse.csr_matrix(((grad*w[:,None]).ravel(),cols,
                          np.arange(0,grad.size+1,14)),shape=(len(gap),7*n)))
@@ -356,7 +369,7 @@ def surface_pairs(surfaces,cuts,pos,rot,scale,radius):
         for m,(b,y,v,ny,tree) in enumerate(clouds):
             if l==m or not len(a) or not len(b):
                 continue
-            p=rng.choice(len(a),min(len(a),45000),replace=False)
+            p=rng.choice(len(a),min(len(a),60000),replace=False)
             dist,q=tree.query(u[p],distance_upper_bound=radius,workers=4)
             finite=dist<radius
             p,q=p[finite],q[finite]

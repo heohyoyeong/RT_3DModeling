@@ -167,7 +167,7 @@ def stabilize(points, step):
         points[:,2] = (mean+.9*h)/(total+.9)
 
 
-def projected_depth(points, pose, frame, scale, clearance=None):
+def projected_depth(points, pose, frame, scale, clearance=None, depth_mm=None, K=None):
     """Sample registered, verified camera Z at the candidate world positions."""
     walk, i = frame
     R, t = pose[:,:3], pose[:,3]
@@ -179,16 +179,17 @@ def projected_depth(points, pose, frame, scale, clearance=None):
     ids = np.flatnonzero(visible)
     if not len(ids):
         return None
-    with np.load(walk.depths/f"{i:06d}.npz") as data:
-        K = data["K"]
-    depth = np.load(walk.verified/f"{i:06d}.npy",mmap_mode="r")
+    if K is None:
+        with np.load(walk.depths/f"{i:06d}.npz") as data:
+            K = data["K"]
+    depth = np.load(walk.verified/f"{i:06d}.npy",mmap_mode="r") if depth_mm is None else depth_mm
     uv = local[ids]@K.T
     u,v = np.rint(uv[:,:2]/uv[:,2,None]).astype(int).T
     inside = (u>=2)&(v>=2)&(u<depth.shape[1]-2)&(v<depth.shape[0]-2)
     ids, u, v = ids[inside], u[inside], v[inside]
     if not len(ids):
         return None
-    observed = depth[v,u]*scale
+    observed = depth[v,u]*scale if depth_mm is None else depth[v,u].astype(np.float32)*np.float32(1e-3)
     z = local[ids,2]
     tol = .06+.045*z
     free = observed > z+tol
@@ -196,7 +197,7 @@ def projected_depth(points, pose, frame, scale, clearance=None):
     return ids,u,v,z,observed,supported,free,K,depth.shape
 
 
-def verify(points, distance, scene, poses, frames, scale, views, raster):
+def verify(points, distance, scene, poses, frames, scale, views, raster, depths_mm=None, K_list=None):
     """Veto measured free space and check agreement in the original photographs."""
     size = len(points)
     through = np.zeros(size, np.int32)
@@ -209,7 +210,11 @@ def verify(points, distance, scene, poses, frames, scale, views, raster):
         R, t = poses[k][:,:3], poses[k][:,3]
         center = -R.T@t
         centers.append(center)
-        result = projected_depth(points, poses[k], frames[k], scale[k], clearance)
+        result = projected_depth(
+            points, poses[k], frames[k], scale[k], clearance,
+            depth_mm=None if depths_mm is None else depths_mm[k],
+            K=None if K_list is None else K_list[k],
+        )
         if result is None:
             continue
         ids,u,v,z,observed,supported,free,K,shape = result
@@ -326,7 +331,7 @@ def attach(mesh, points, colors, step, scene):
     return len(faces_new)
 
 
-def seal_slits(mesh, poses, frames, scale, views):
+def seal_slits(mesh, poses, frames, scale, views, depths_mm=None, K_list=None):
     """Close short, nearly planar boundary loops even on vertical risers."""
     from scipy.sparse import coo_matrix
     from scipy.sparse.csgraph import connected_components
@@ -347,19 +352,19 @@ def seal_slits(mesh, poses, frames, scale, views):
     successor[rim[:,0]] = rim[:,1]
     patches = []
     for group in groups:
-        if not 3 <= len(group) <= 64 or (degree[group]!=1).any() or (arrivals[group]!=1).any():
+        if not 3 <= len(group) <= 96 or (degree[group]!=1).any() or (arrivals[group]!=1).any():
             continue
         loop = [verts[group[0]]]
         while len(loop)<len(group):
             loop.append(successor[loop[-1]])
         points = vertices[loop]
-        if np.ptp(points,axis=0).max()>.55:
+        if np.ptp(points,axis=0).max()>.80:
             continue
         # A hole winds against the surrounding surface. Keep outside contours open.
         centered = points-points.mean(0)
         normal = np.cross(np.roll(centered,-1,axis=0),centered).sum(0)
         area2 = np.linalg.norm(normal)
-        if area2<1e-6 or area2>.090:
+        if area2<1e-6 or area2>.22:
             continue
         normal /= area2
         if normals[loop].mean(0)@normal<.66 or np.max(np.abs(centered@normal))>.042:
@@ -390,7 +395,11 @@ def seal_slits(mesh, poses, frames, scale, views):
     hits = np.zeros(len(test),int)
     free = np.zeros_like(hits)
     for k in views:
-        result = projected_depth(test, poses[k], frames[k], scale[k])
+        result = projected_depth(
+            test, poses[k], frames[k], scale[k],
+            depth_mm=None if depths_mm is None else depths_mm[k],
+            K=None if K_list is None else K_list[k],
+        )
         if result is not None:
             ids, _, _, _, _, supported, through, _, _ = result
             hits[ids] += supported
@@ -410,7 +419,7 @@ def seal_slits(mesh, poses, frames, scale, views):
     return len(new)
 
 
-def complete_surface(mesh, settings, poses, frames, scale, views, raster):
+def complete_surface(mesh, settings, poses, frames, scale, views, raster, depths_mm=None, K_list=None):
     step = float(settings.get("grid_m", .035))
     span = float(settings.get("max_span_m", 2.6))
     if not (.015 <= step <= .08 and 3*step <= span <= 4.):
@@ -422,9 +431,9 @@ def complete_surface(mesh, settings, poses, frames, scale, views, raster):
     print(f"[복원] 표면 후보 {len(points):,}개 / 촬영 시점 {len(views)}개", flush=True)
     stats = dict(proposed=0, accepted=0, free_space_veto=0, multi_view_color=0)
     if len(points):
-        keep, colors, stats = verify(points,distance,scene,poses,frames,scale,views,raster)
+        keep, colors, stats = verify(points,distance,scene,poses,frames,scale,views,raster,depths_mm=depths_mm,K_list=K_list)
         attach(mesh,points[keep],colors[keep],step,scene)
-    stats["slit_faces"] = seal_slits(mesh,poses,frames,scale,views)
+    stats["slit_faces"] = seal_slits(mesh,poses,frames,scale,views,depths_mm=depths_mm,K_list=K_list)
     stats.update(grid_m=step, max_span_m=span, original_vertices=nv, original_faces=nf,
                  added_vertices=len(mesh.vertices)-nv, added_faces=len(mesh.triangles)-nf)
     print(f"[복원] 새 정점 {stats['added_vertices']:,}개 / 새 면 {stats['added_faces']:,}개",flush=True)

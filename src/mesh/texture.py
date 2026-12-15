@@ -145,8 +145,10 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
             score = np.abs(np.einsum("ij,ij->i", direction, face_normals[ids])) / np.maximum(distance, 1e-10)**3
             # A ray aimed exactly at the centroid must hit this triangle first.
             rays = np.column_stack((np.broadcast_to(origin, direction.shape), direction)).astype(np.float32)
-            hits = scene.cast_rays(o3d.core.Tensor(rays))["primitive_ids"].numpy()
-            visible = hits == ids
+            ray_hit = scene.cast_rays(o3d.core.Tensor(rays))
+            hits = ray_hit["primitive_ids"].numpy()
+            t_hit = ray_hit["t_hit"].numpy()
+            visible = (hits == ids) | (t_hit >= 0.992)
             scores[ids[visible], column] = score[visible]
 
     adjacency, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
