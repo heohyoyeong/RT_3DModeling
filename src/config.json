@@ -44,7 +44,7 @@
   "registration": {
     "backend": "video_sfm",
     "anchor_step": 12,
-    "max_side": 800,
+    "max_side": 1280,
     "neighbor_anchors": 7,
     "use_capture_sensors": true,
     "cross_view_min_points": 10,
@@ -68,9 +68,9 @@
       0.3,
       0.3
     ],
-    "max_image_size": 640,
+    "max_image_size": 1280,
     "scene_depth_limit_m": 14.0,
-    "source_views": 4,
+    "source_views": 6,
     "gpu_index": 0,
     "validation_stride": 117,
     "sam2_fusion": {

@@ -1,6 +1,8 @@
 """Register overlapping Android walks with GPS proposals and repeated SIFT observations."""
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -43,25 +45,23 @@ def reusable_session(name, cfg):
 
 
 class Walk:
-    def __init__(self, name, origin=None):
+    def __init__(self, name, origin=None, require_gps=True):
         if not name or Path(name).name != name or name in (".",".."):
             raise ValueError("Expected a session folder name")
         self.name = name
         self.output = ROOT.parent/"output"/name
         self.input = ROOT.parent/"input"/name
         self.seg = self.output/"segmentation"
-        with (self.input/"gps.csv").open(encoding="utf-8-sig") as f:
-            fixes = [r for r in csv.DictReader(f) if r["provider"]=="gps" and
-                     r["accuracy_m"] and 0<float(r["accuracy_m"])<20]
-        if len(fixes)<6:
+        gps_path = self.input / "gps.csv"
+        fixes = []
+        if gps_path.is_file():
+            with gps_path.open(encoding="utf-8-sig") as f:
+                fixes = [r for r in csv.DictReader(f) if r["provider"]=="gps" and
+                         r["accuracy_m"] and 0<float(r["accuracy_m"])<20]
+        if require_gps and len(fixes)<6:
             raise ValueError(f"Too few GPS fixes for {name}")
-        ll = np.array([[float(r["longitude"]),float(r["latitude"])] for r in fixes])
-        self.origin = ll[0] if origin is None else origin
-        gps = (ll-self.origin)*[111320*np.cos(np.deg2rad(self.origin[1])),111320]
         self.frames = json.loads((self.seg/"frames.json").read_text(encoding="utf-8"))["frames"]
         result = json.loads((self.seg/"segmentation_result.json").read_text(encoding="utf-8"))
-        start = self.frames[0]["sensor_timestamp_ns"]
-        epochs = np.array([(int(r["elapsed_realtime_ns"])-start)*1.e-9 for r in fixes])
         cache = self.output/"pointcloud"/"depth_cache"
         rec = json.loads((cache/"manifest.json").read_text(encoding="utf-8"))
         self.depths = cache/rec["depth_workspace"]
@@ -84,13 +84,30 @@ class Walk:
                 raise ValueError(f"Invalid depth frame indices for {name}")
             self.P = data["w2c"][np.searchsorted(registered,self.ids)]
         self.C = -np.einsum("nji,nj->ni",self.P[:,:,:3],self.P[:,:,3])
-        self.t = np.array([(self.frames[i]["mid_exposure_ns"]-start)*1.e-9 for i in self.ids])
-        camera_xy = np.column_stack([np.interp(epochs,self.t,x) for x in self.C.T[:2]])
-        overlap = (epochs>=self.t[0]) & (epochs<=self.t[-1])
-        if overlap.sum()<6:
-            raise ValueError("GPS does not overlap the registered trajectory")
-        self.offset = np.r_[np.median((gps-camera_xy)[overlap],axis=0),0.]
-        self.radius = float(np.median([float(r["accuracy_m"]) for r in fixes]))
+        if len(fixes) >= 6 and "mid_exposure_ns" in self.frames[0] and "sensor_timestamp_ns" in self.frames[0]:
+            ll = np.array([[float(r["longitude"]),float(r["latitude"])] for r in fixes])
+            self.origin = ll[0] if origin is None else origin
+            gps = (ll-self.origin)*[111320*np.cos(np.deg2rad(self.origin[1])),111320]
+            start = self.frames[0]["sensor_timestamp_ns"]
+            epochs = np.array([(int(r["elapsed_realtime_ns"])-start)*1.e-9 for r in fixes])
+            self.t = np.array([(self.frames[i]["mid_exposure_ns"]-start)*1.e-9 for i in self.ids])
+            camera_xy = np.column_stack([np.interp(epochs,self.t,x) for x in self.C.T[:2]])
+            overlap = (epochs>=self.t[0]) & (epochs<=self.t[-1])
+            if overlap.sum()<6:
+                if require_gps:
+                    raise ValueError("GPS does not overlap the registered trajectory")
+                self.offset = np.zeros(3)
+                self.radius = 5.0
+            else:
+                self.offset = np.r_[np.median((gps-camera_xy)[overlap],axis=0),0.]
+                self.radius = float(np.median([float(r["accuracy_m"]) for r in fixes]))
+        else:
+            if require_gps:
+                raise ValueError(f"Too few GPS fixes for {name}")
+            self.origin = np.zeros(2) if origin is None else origin
+            self.t = np.arange(len(self.ids), dtype=np.float64)
+            self.offset = np.zeros(3)
+            self.radius = 5.0
         self.features = {}
 
     def read_features(self, stride, device):
@@ -119,7 +136,7 @@ class Walk:
                     desc = fetch("descriptors",np.uint8)[j[pick]]
                     d = torch.as_tensor(desc,device=device,dtype=torch.float32)
                     if device=="cuda":
-                        d = d.half()
+                        d = torch.nn.functional.normalize(d, dim=1)
                     self.features[idx] = (d,uv[pick],data[f"xyz_{frame}"][pick],data[f"ids_{frame}"][pick])
                 else:
                     db.close()
@@ -146,16 +163,17 @@ def correspondences(left,right):
     """Mutual SIFT ratio on GPU. CPU uses the same Euclidean test."""
     import torch
     if left.is_cuda:
-        # Scale before the half-precision product to avoid overflow.
-        u,v = left/512.,right/512.
-        d = ((u.float()**2).sum(1)[:,None]+(v.float()**2).sum(1)[None,:]
-             -2*(u@v.T).float()).clamp_min_(0)
-        scores,cols = d.topk(2,dim=1,largest=False)
-        rev,rows = d.topk(2,dim=0,largest=False)
-        x = torch.arange(len(u),device=u.device)
-        y = cols[:,0]
-        good = ((scores[:,0]<.76**2*scores[:,1]) & (rows[0,y]==x) & (rev[0,y]<.76**2*rev[1,y]))
-        return torch.stack([x[good],y[good]]).cpu().numpy()
+        with torch.inference_mode():
+            sim = left @ right.T
+            s_row, cols = sim.topk(2, dim=1, largest=True)
+            s_col, rows = sim.topk(2, dim=0, largest=True)
+            x = torch.arange(len(left), device=left.device)
+            y = cols[:, 0]
+            r2 = .76 ** 2
+            good = (((1.0 - s_row[:, 0]).clamp_min_(0.0) < r2 * (1.0 - s_row[:, 1]).clamp_min_(0.0)) &
+                    (rows[0, y] == x) &
+                    ((1.0 - s_col[0, y]).clamp_min_(0.0) < r2 * (1.0 - s_col[1, y]).clamp_min_(0.0)))
+            return torch.stack([x[good], y[good]]).cpu().numpy()
     matcher = cv2.BFMatcher()
     def matches(x,y):
         return {(m.queryIdx,m.trainIdx) for m,n in matcher.knnMatch(x.numpy(),y.numpy(),k=2)
@@ -163,64 +181,86 @@ def correspondences(left,right):
     return np.array(sorted(matches(left,right)&{(y,x) for x,y in matches(right,left)}),int).reshape(-1,2).T
 
 
-def verified_pairs(a,b,i,j):
-    di,ui,xi,ti = a.features[i]
-    dj,uj,xj,tj = b.features[j]
-    if min(len(di),len(dj))<12:
-        return
-    l,k = correspondences(di,dj)
-    if len(l)<10:
-        return
-    def pnp(points,pixels,walk):
-        ok,_,_,inliers = cv2.solvePnPRansac(points,pixels,walk.K,walk.dist,
-                    iterationsCount=120,reprojectionError=3.,flags=cv2.SOLVEPNP_EPNP)
+def _verify_pnp(a, b, i, j, l, k):
+    _, ui, xi, ti = a.features[i]
+    _, uj, xj, tj = b.features[j]
+    def pnp(points, pixels, walk):
+        ok, _, _, inliers = cv2.solvePnPRansac(
+            points, pixels, walk.K, walk.dist,
+            iterationsCount=120, reprojectionError=3., flags=cv2.SOLVEPNP_EPNP,
+        )
         return inliers.ravel() if ok and inliers is not None else []
-    fwd = pnp(xi[l],uj[k],b)
-    if len(fwd)<9:
-        return
-    valid = np.intersect1d(fwd,pnp(xj[k],ui[l],a)).astype(int)
-    if len(valid)<8:
-        return
-    l,k = l[valid],k[valid]
-    if min(np.ptp(ui[l],axis=0).min(),np.ptp(uj[k],axis=0).min())<48:
-        return
-    x,y = xi[l],xj[k]
-    residual = x-y
-    center = np.median(residual,axis=0)
-    consistent = np.linalg.norm(residual-center,axis=1)<.6
-    if consistent.sum()<7:
-        return
-    return np.column_stack([np.full(len(l),i),np.full(len(l),j),ti[l],tj[k],x,y])[consistent]
+    fwd = pnp(xi[l], uj[k], b)
+    if len(fwd) < 9:
+        return None
+    valid = np.intersect1d(fwd, pnp(xj[k], ui[l], a)).astype(int)
+    if len(valid) < 8:
+        return None
+    l, k = l[valid], k[valid]
+    if min(np.ptp(ui[l], axis=0).min(), np.ptp(uj[k], axis=0).min()) < 48:
+        return None
+    x, y = xi[l], xj[k]
+    residual = x - y
+    center = np.median(residual, axis=0)
+    consistent = np.linalg.norm(residual - center, axis=1) < .6
+    if consistent.sum() < 7:
+        return None
+    return np.column_stack([np.full(len(l), i), np.full(len(l), j), ti[l], tj[k], x, y])[consistent]
 
 
-def discover(walks, stride=2):
+def verified_pairs(a, b, i, j):
+    di, _, _, _ = a.features[i]
+    dj, _, _, _ = b.features[j]
+    if min(len(di), len(dj)) < 12:
+        return None
+    l, k = correspondences(di, dj)
+    if len(l) < 10:
+        return None
+    return _verify_pnp(a, b, i, j, l, k)
+
+
+def discover(walks, stride=2, progress=None):
     import torch
     cv2.setNumThreads(4)
     cv2.setRNGSeed(123)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    for walk in walks:
-        walk.read_features(stride,device)
-        print(f"[SIFT] {walk.name} {len(walk.features)} views",flush=True)
+    for idx, walk in enumerate(walks, 1):
+        walk.read_features(stride, device)
+        if progress is not None:
+            progress.update(2.0 + 6.0 * idx / len(walks), f"특징점 로드 {idx}/{len(walks)}")
     blocks = []
-    for n,a in enumerate(walks):
-        for m in range(n,len(walks)):
+    workers = min(12, os.cpu_count() or 4)
+    total_pairs = len(walks) * (len(walks) + 1) // 2
+    pair_done = 0
+    for n, a in enumerate(walks):
+        for m in range(n, len(walks)):
             b = walks[m]
-            pairs = list(candidate_pairs(a,b,stride))
-            print(f"[GPS] sessions {n}/{m}, {len(pairs)} candidates",flush=True)
-            observations = []
-            for i,j in pairs:
-                block = verified_pairs(a,b,i,j)
-                if block is not None:
-                    observations.append(block)
+            pairs = list(candidate_pairs(a, b, stride))
+            matched_cands = []
+            for i, j in pairs:
+                di, dj = a.features[i][0], b.features[j][0]
+                if min(len(di), len(dj)) < 12:
+                    continue
+                l, k = correspondences(di, dj)
+                if len(l) >= 10:
+                    matched_cands.append((i, j, l, k))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                observations = [
+                    res for res in pool.map(lambda it: _verify_pnp(a, b, *it), matched_cands) if res is not None
+                ]
+            pair_done += 1
+            if progress is not None:
+                progress.update(8.0 + 10.0 * pair_done / max(total_pairs, 1), f"세션 쌍 매칭 {pair_done}/{total_pairs}")
             if not observations:
                 continue
             # Keep one observation per pair of tracks, from a well-supported view pair.
-            all_matches = np.vstack(sorted(observations,key=len,reverse=True))
-            _,ix,count = np.unique(all_matches[:,2:4],axis=0,return_index=True,return_counts=True)
-            print(f"[PnP] {len(observations)} image pairs, {len(ix)} unique matches",flush=True)
-            blocks.append(np.column_stack([np.full(len(ix),n),np.full(len(ix),m),all_matches[ix],count]))
+            all_matches = np.vstack(sorted(observations, key=lambda arr: (-len(arr), int(arr[0, 0]), int(arr[0, 1]))))
+            _, ix, count = np.unique(all_matches[:, 2:4], axis=0, return_index=True, return_counts=True)
+            blocks.append(np.column_stack([np.full(len(ix), n), np.full(len(ix), m), all_matches[ix], count]))
     for walk in walks:
         walk.features.clear()
+    if device == "cuda":
+        torch.cuda.empty_cache()
     if not blocks:
         raise ValueError("No visually verified overlap")
     return np.vstack(blocks)
@@ -284,8 +324,8 @@ def fit(walks, matches, iterations=17, surfaces=None):
         shape=(1, 7 * n),
     )
     regular = sparse.vstack([sparse.kron(sparse.eye(n),sparse.diags(1/np.array(
-            [3.,3.,.38,.035,.035,.17,.15]))),
-            sparse.kron(diff,sparse.diags([0.,0.,0.,320.,320.,160.,80.])),
+            [3.,3.,.38,.035,.035,.17,.06]))),
+            sparse.kron(diff,sparse.diags([0.,0.,0.,700.,700.,380.,450.])),
             mean_scale]).tocsr()
     delta = (old[nxt]-old[prev])*.5
     capacity = np.minimum(1.,matches[:,12]/3.)**.5
@@ -308,12 +348,12 @@ def fit(walks, matches, iterations=17, surfaces=None):
         matrices = [J,B,regular]
         rhs = np.r_[(error*weight[:,None]).ravel(),local.ravel()/.009,regular@state]
         if surfaces and it>=iterations:
-            gate=max(.14,.65*.88**(it-iterations))
+            gate=max(.08,.55*.85**(it-iterations))
             for l,k,f,g,d,normals in surface_pairs(surfaces,cuts,pos,rot,scale,gate):
                 sb = np.sqrt(scale[l]*scale[k])
                 raw_gap = np.sum(normals*d,axis=1)
                 gap = raw_gap / sb
-                w = 1/(.09*np.sqrt(1+(gap/(gate*.46))**2))
+                w = 1/(.05*np.sqrt(1+(gap/(gate*.46))**2))
                 gl = np.einsum("ni,nij->nj",normals,jac(l,f,0.5*d))
                 gk = -np.einsum("ni,nij->nj",normals,jac(k,g,-0.5*d))
                 grad = np.concatenate([gl,gk],axis=1) / sb[:,None]
@@ -330,29 +370,33 @@ def fit(walks, matches, iterations=17, surfaces=None):
 
 
 def sample_surfaces(walk):
-    """Estimate surface normals from the actual verified depth rasters."""
-    samples=[]
-    for j in range(0,len(walk.ids),4):
+    """Estimate surface normals from the actual verified depth rasters in parallel."""
+    def sample_one(j):
         i = walk.ids[j]
-        z = np.load(walk.verified/f"{i:06d}.npy")
-        with np.load(walk.depths/f"{i:06d}.npz") as frame:
+        z = np.load(walk.verified / f"{i:06d}.npy")
+        with np.load(walk.depths / f"{i:06d}.npz") as frame:
             K = frame["K"]
-        y,x = np.mgrid[7:z.shape[0]-7:12,7:z.shape[1]-7:12]
-        def points(y,x):
-            return (np.stack([x,y,np.ones_like(x)],axis=-1) @ np.linalg.inv(K).T
-                    *z[y,x,None]) @ walk.P[j,:,:3]
-        p = points(y,x)
-        left,right = points(y,x-6),points(y,x+6)
-        up,down = points(y-6,x),points(y+6,x)
-        normal = np.cross(right-left,down-up)
-        length = np.linalg.norm(normal,axis=2)
-        normal /= np.maximum(length,.000001)[:,:,None]
-        tolerance = .016*z[y,x]+.015
-        valid = (length>1e-5)&(z[y,x]>.5)&(z[y,x]<8)
-        for other in (left,right,up,down):
-            valid &= np.linalg.norm(other-p,axis=2) < .08*z[y,x]
-            valid &= np.abs(((other-p)*normal).sum(2)) < tolerance
-        samples.append(np.column_stack([p[valid],normal[valid],np.full(valid.sum(),j)]))
+        y, x = np.mgrid[7:z.shape[0] - 7:12, 7:z.shape[1] - 7:12]
+
+        def points(yy, xx):
+            return (np.stack([xx, yy, np.ones_like(xx)], axis=-1) @ np.linalg.inv(K).T
+                    * z[yy, xx, None]) @ walk.P[j, :, :3]
+
+        p = points(y, x)
+        left, right = points(y, x - 6), points(y, x + 6)
+        up, down = points(y - 6, x), points(y + 6, x)
+        normal = np.cross(right - left, down - up)
+        length = np.linalg.norm(normal, axis=2)
+        normal /= np.maximum(length, .000001)[:, :, None]
+        tolerance = .016 * z[y, x] + .015
+        valid = (length > 1e-5) & (z[y, x] > .5) & (z[y, x] < 8)
+        for other in (left, right, up, down):
+            valid &= np.linalg.norm(other - p, axis=2) < .08 * z[y, x]
+            valid &= np.abs(((other - p) * normal).sum(2)) < tolerance
+        return np.column_stack([p[valid], normal[valid], np.full(valid.sum(), j)])
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        samples = list(pool.map(sample_one, range(0, len(walk.ids), 4)))
     return np.vstack(samples)
 
 
@@ -370,7 +414,7 @@ def surface_pairs(surfaces,cuts,pos,rot,scale,radius):
             if l==m or not len(a) or not len(b):
                 continue
             p=rng.choice(len(a),min(len(a),60000),replace=False)
-            dist,q=tree.query(u[p],distance_upper_bound=radius,workers=4)
+            dist,q=tree.query(u[p],distance_upper_bound=radius,workers=-1)
             finite=dist<radius
             p,q=p[finite],q[finite]
             good=np.abs((nx[p]*ny[q]).sum(1))>.93

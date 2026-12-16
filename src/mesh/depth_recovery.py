@@ -1,8 +1,13 @@
 """Cross-session multi-view depth recovery and harmonization for merged TSDF."""
+from concurrent.futures import ThreadPoolExecutor
+import os
+
 import cv2
 import numpy as np
 import torch
 from torch.nn.functional import grid_sample
+
+from pointcloud.metric_scene import erode_depth_edges, sky_mask
 
 
 def encode_mm(depth_m):
@@ -51,13 +56,36 @@ def select_neighbors(poses, session_ids, max_neighbors=16, max_dist=6.0):
 
 
 @torch.inference_mode()
-def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, max_depth_m=9.5, log_every=200):
+def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, skies=None,
+                          max_depth_m=9.5, log_every=200, progress=None):
     """Recover corroborated raw-depth gaps and harmonize small cross-session offsets."""
     n = len(poses)
     device = torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
     neighbors = select_neighbors(poses, session_ids)
     session_arr = np.asarray(session_ids)
     ray_cache = {}
+
+    same_shape = n > 0 and len({v.shape for v in verified_mm}) == 1
+    gpu_resident = False
+    ver_gpu = raw_gpu = None
+    if device.type == "cuda" and same_shape:
+        h0, w0 = verified_mm[0].shape
+        bytes_needed = 2 * n * h0 * w0 * 2
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        if free_bytes > bytes_needed + 3_000_000_000:
+            ver_gpu = torch.empty((n, 1, h0, w0), device=device, dtype=torch.float16)
+            raw_gpu = torch.empty((n, 1, h0, w0), device=device, dtype=torch.float16)
+            for s in range(0, n, 64):
+                e = min(s + 64, n)
+                ver_gpu[s:e, 0] = torch.as_tensor(
+                    np.stack([decode_mm(v) for v in verified_mm[s:e]]), device=device, dtype=torch.float16
+                )
+                raw_gpu[s:e, 0] = torch.as_tensor(
+                    np.stack([decode_mm(r) for r in raw_cand_mm[s:e]]), device=device, dtype=torch.float16
+                )
+            gpu_resident = True
+            if progress is None:
+                print(f"[Depth Recovery] GPU-resident ({n}x{h0}x{w0}, {bytes_needed / 1e6:.0f} MB VRAM)", flush=True)
 
     def get_rays(shape, K):
         key = (shape, K.tobytes())
@@ -76,33 +104,40 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
     verified_after = 0
 
     for k in range(n):
-        ver_np = decode_mm(verified_mm[k])
-        raw_np = decode_mm(raw_cand_mm[k])
-        h, w = ver_np.shape
-        ver_mask_np = ver_np > 0.0
-        verified_before += int(ver_mask_np.sum())
+        if gpu_resident:
+            ver_k = ver_gpu[k, 0].float()
+            raw_k = raw_gpu[k, 0].float()
+        else:
+            ver_k = torch.as_tensor(decode_mm(verified_mm[k]), device=device, dtype=torch.float32)
+            raw_k = torch.as_tensor(decode_mm(raw_cand_mm[k]), device=device, dtype=torch.float32)
+
+        h, w = ver_k.shape
+        ver_mask = ver_k > 0.0
+        has_ver = bool(ver_mask.any().item())
+        verified_before += int(ver_mask.sum().item())
 
         neigh = neighbors[k]
-        if not neigh:
-            merged_mm.append(verified_mm[k].copy())
-            verified_after += int(ver_mask_np.sum())
+        cand_mask = (~ver_mask) & (raw_k > 0.0)
+        has_cand = bool(cand_mask.any().item())
+
+        if not neigh or not (has_ver or has_cand):
+            final_np = ver_k.cpu().numpy()
+            if skies is not None and skies[k] is not None:
+                final_np = erode_depth_edges(final_np, sky=skies[k])
+            merged_mm.append(encode_mm(final_np))
+            verified_after += int((final_np > 0.0).sum())
             continue
 
-        cand_mask_np = (~ver_mask_np) & (raw_np > 0.0)
-        if not (ver_mask_np.any() or cand_mask_np.any()):
-            merged_mm.append(verified_mm[k].copy())
-            continue
-
-        ver_k = torch.as_tensor(ver_np, device=device, dtype=torch.float32)
-        raw_k = torch.as_tensor(raw_np, device=device, dtype=torch.float32)
-        query_flat = torch.where(ver_k > 0.0, ver_k, raw_k).reshape(-1)
+        query_flat = torch.where(ver_mask, ver_k, raw_k).reshape(-1)
         rays = get_rays((h, w), K_list[k])
         pose = poses[k]
 
-        # Group neighbors by image shape so grid_sample batches cleanly even across mixed resolutions.
-        by_shape = {}
-        for j in neigh:
-            by_shape.setdefault(verified_mm[j].shape, []).append(j)
+        if gpu_resident:
+            by_shape = {(h, w): neigh}
+        else:
+            by_shape = {}
+            for j in neigh:
+                by_shape.setdefault(verified_mm[j].shape, []).append(j)
 
         z_list, dirz_list, verj_list, rawj_list = [], [], [], []
         trans_list, along_list, cross_list = [], [], []
@@ -124,11 +159,14 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
                 dim=-1,
             ).reshape(len(group), h, w, 2)
 
-            maps = torch.as_tensor(
-                np.stack([np.stack([decode_mm(verified_mm[j]), decode_mm(raw_cand_mm[j])]) for j in group]),
-                device=device,
-                dtype=torch.float32,
-            )
+            if gpu_resident:
+                maps = torch.cat([ver_gpu[group], raw_gpu[group]], dim=1).float()
+            else:
+                maps = torch.as_tensor(
+                    np.stack([np.stack([decode_mm(verified_mm[j]), decode_mm(raw_cand_mm[j])]) for j in group]),
+                    device=device,
+                    dtype=torch.float32,
+                )
             sampled = grid_sample(maps, grid, mode="nearest", padding_mode="zeros", align_corners=False)
 
             unit = direction / torch.linalg.vector_norm(direction, dim=-1, keepdim=True).clamp_min(1e-6)
@@ -145,7 +183,7 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
             cross_list.append(torch.as_tensor(session_arr[group] != session_arr[k], device=device, dtype=torch.bool))
 
         z_j = torch.cat(z_list, dim=0)
-        dir_z = torch.cat(dirz_list, dim=0)
+        dir_z = torch.cat(dirz_list, dim=0).clamp_min(0.0)
         ver_j = torch.cat(verj_list, dim=0)
         raw_j = torch.cat(rawj_list, dim=0)
         transverse = torch.cat(trans_list, dim=0)
@@ -155,8 +193,8 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
         out = ver_k.clone()
 
         # Part A: recover gap pixels (verified == 0, raw_cand > 0) with multi-view parallax and no free-space conflict.
-        if cand_mask_np.any():
-            cand_flat = torch.as_tensor(cand_mask_np.ravel(), device=device, dtype=torch.bool)
+        if has_cand:
+            cand_flat = cand_mask.reshape(-1)
             usable = (z_j > 0.15) & (transverse > along * 0.012)
             tol = 0.035 * z_j + 0.03
             ag_ver = usable & (ver_j > 0.0) & ((ver_j - z_j).abs() <= tol)
@@ -178,7 +216,7 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
             )
             if accept.any():
                 neigh_depth = torch.where(ag_ver, ver_j, raw_j)
-                delta = ((neigh_depth - z_j) * dir_z.clamp_min(0.0) * ag_any).sum(0) / (sup_any + 1.0)
+                delta = ((neigh_depth - z_j) * dir_z * ag_any).sum(0) / (sup_any + 1.0)
                 delta = delta.clamp(-0.04 * query_flat, 0.04 * query_flat)
                 rec = torch.where(accept, (query_flat + delta).clamp(0.30, max_depth_m), 0.0).reshape(h, w)
                 rec_np = rec.cpu().numpy()
@@ -187,32 +225,39 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
                 rec_mask = rec_np > 0.0
                 if rec_mask.any():
                     recovered_total += int(rec_mask.sum())
-                    out_np = out.cpu().numpy()
-                    out_np[rec_mask] = rec_np[rec_mask]
-                    out = torch.as_tensor(out_np, device=device, dtype=torch.float32)
+                    rec_t = torch.as_tensor(rec_np, device=device, dtype=torch.float32)
+                    out = torch.where(rec_t > 0.0, rec_t, out)
 
         # Part B: gently pull already-verified pixels toward agreeing cross-session verified surfaces.
-        if ver_mask_np.any() and is_cross.any():
-            ver_flat = torch.as_tensor(ver_mask_np.ravel(), device=device, dtype=torch.bool)
+        if has_ver and is_cross.any():
+            ver_flat = ver_mask.reshape(-1)
             cross_usable = is_cross & (z_j > 0.15) & (transverse > along * 0.010) & (ver_j > 0.0)
             cross_ag = cross_usable & ((ver_j - z_j).abs() <= 0.04 * z_j + 0.05)
             c_cnt = cross_ag.sum(0)
             has_cross = ver_flat & (c_cnt > 0)
             if has_cross.any():
-                c_delta = 0.4 * ((ver_j - z_j) * dir_z.clamp_min(0.0) * cross_ag).sum(0) / c_cnt.clamp_min(1)
+                c_delta = 0.4 * ((ver_j - z_j) * dir_z * cross_ag).sum(0) / c_cnt.clamp_min(1)
                 c_delta = torch.where(has_cross, c_delta.clamp(-0.08, 0.08), 0.0).reshape(h, w)
-                out = torch.where(ver_k > 0.0, (out + c_delta).clamp_min(0.10), out)
+                out = torch.where(ver_mask, (out + c_delta).clamp_min(0.10), out)
                 harmonized_total += int(has_cross.sum().item())
 
         final_np = out.cpu().numpy()
+        if skies is not None and skies[k] is not None:
+            final_np = erode_depth_edges(final_np, sky=skies[k])
         merged_mm.append(encode_mm(final_np))
         verified_after += int((final_np > 0.0).sum())
 
-        if log_every and ((k + 1) % log_every == 0 or k + 1 == n):
+        if progress is not None:
+            progress.update(25.0 + 10.0 * (k + 1) / n, f"깊이 복구 {k + 1}/{n}")
+        elif log_every and ((k + 1) % log_every == 0 or k + 1 == n):
             print(
                 f"[Depth Recovery] {k + 1}/{n} recovered +{recovered_total:,}px, harmonized {harmonized_total:,}px",
                 flush=True,
             )
+
+    if gpu_resident:
+        del ver_gpu, raw_gpu
+        torch.cuda.empty_cache()
 
     stats = dict(
         verified_before=int(verified_before),
@@ -220,22 +265,22 @@ def recover_and_harmonize(poses, K_list, verified_mm, raw_cand_mm, session_ids, 
         harmonized_pixels=int(harmonized_total),
         verified_after=int(verified_after),
         max_depth_m=float(max_depth_m),
+        gpu_resident=gpu_resident,
     )
     return merged_mm, stats
 
 
-def prepare_merged_depths(poses, frames, scale, max_depth_m=9.5):
-    """Load cached per-session depths/confidences and run cross-session recovery."""
-    K_list = []
-    verified_mm = []
-    raw_cand_mm = []
-    session_ids = []
+def prepare_merged_depths(poses, frames, scale, raster=None, max_depth_m=9.5, progress=None):
+    """Load cached per-session depths in parallel, mask sky/edges, and run GPU recovery."""
     session_map = {}
-
-    for k, (w, i) in enumerate(frames):
+    session_ids = []
+    for w, _ in frames:
         if w.name not in session_map:
             session_map[w.name] = len(session_map)
         session_ids.append(session_map[w.name])
+
+    def load_frame(k):
+        w, i = frames[k]
         with np.load(w.depths / f"{i:06d}.npz") as source:
             K = source["K"].copy()
             if not np.allclose(source["pose"], w.P[np.searchsorted(w.ids, i)]):
@@ -243,7 +288,7 @@ def prepare_merged_depths(poses, frames, scale, max_depth_m=9.5):
             raw_depth = source["depth"] * scale[k]
             in_range = source["in_range"].astype(bool)
             stage_conf = source["stage_confidence"]
-        ver = np.load(w.verified / f"{i:06d}.npy") * scale[k]
+        ver = (np.load(w.verified / f"{i:06d}.npy") * scale[k]).astype(np.float32)
         cand_ok = (
             in_range
             & np.isfinite(raw_depth)
@@ -253,11 +298,34 @@ def prepare_merged_depths(poses, frames, scale, max_depth_m=9.5):
             & (stage_conf.min(axis=0) >= 0.08)
         )
         raw_cand = np.where(cand_ok, raw_depth, 0.0).astype(np.float32)
-        K_list.append(K)
-        verified_mm.append(encode_mm(ver))
-        raw_cand_mm.append(encode_mm(raw_cand))
+        sky = None
+        if raster is not None:
+            rgb, valid_mask = raster(w, i, ver.shape, K)
+            sky = sky_mask(rgb, K, poses[k], dilate_px=1) | (~valid_mask)
+            ver = np.where(sky, np.float32(0.0), ver)
+            raw_cand = erode_depth_edges(raw_cand, sky=sky)
+        return K, encode_mm(ver), encode_mm(raw_cand), sky
+
+    workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        loaded = list(pool.map(load_frame, range(len(frames))))
+
+    K_list = [item[0] for item in loaded]
+    verified_mm = [item[1] for item in loaded]
+    raw_cand_mm = [item[2] for item in loaded]
+    skies = [item[3] for item in loaded] if raster is not None else None
+    del loaded
 
     merged_mm, stats = recover_and_harmonize(
-        poses, K_list, verified_mm, raw_cand_mm, session_ids, max_depth_m=max_depth_m
+        poses, K_list, verified_mm, raw_cand_mm, session_ids, skies=skies,
+        max_depth_m=max_depth_m, progress=progress,
     )
+    if raster is not None:
+        from mesh.ai_depth_refine import smooth_depths_with_normals
+
+        merged_mm, smooth_stats = smooth_depths_with_normals(
+            frames, K_list, merged_mm, skies=skies, progress=progress
+        )
+        stats["normal_smooth"] = smooth_stats
+        stats["verified_after"] = int(sum(int(np.count_nonzero(m)) for m in merged_mm))
     return merged_mm, K_list, stats

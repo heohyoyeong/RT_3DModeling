@@ -1,11 +1,15 @@
 """Combine processed Android sessions in a separate output/merged directory."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
+import os
+import threading
 
 import cv2
 import numpy as np
 
 from common.data_io import merged_root, session_names, settings
+from common.progress import StageProgress
 from camera_registration.multisession import (Walk, discover, fit, residuals, sample_surfaces,
                                              split_tracks)
 
@@ -36,13 +40,15 @@ def check_overlap(count, matches, train, test, errors):
         raise ValueError("Insufficient visual agreement between GPS sessions")
 
 
-def align(walks, dest):
-    matches = discover(walks)
+def align(walks, dest, progress=None):
+    matches = discover(walks, progress=progress)
     train,test = split_tracks(matches)
     cross = matches[:,0]!=matches[:,1]
     np.savez(dest/"ties.npz",matches=matches,train=train,test=test)
     if (train&cross).sum()<30 or (test&cross).sum()<10:
         raise ValueError("Too few independent visual correspondences to merge")
+    if progress is not None:
+        progress.update(19.0, "표면 법선 샘플링 및 정합 최적화", force=True)
     surfaces = [sample_surfaces(w) for w in walks]
     position,rotation,scale = fit(walks,matches[train],surfaces=surfaces)
     initial = np.vstack([w.C+w.offset-walks[0].offset for w in walks])
@@ -55,7 +61,8 @@ def align(walks, dest):
     if (test&~cross).any():
         report["revisits_before"] = statistics(before[test&~cross])
         report["revisits_after"] = statistics(after[test&~cross])
-    print("[Alignment]",report,flush=True)
+    if progress is None:
+        print("[Alignment]",report,flush=True)
     check_overlap(len(walks),matches,train,test,after)
     if not np.isfinite(after).all() or scale.min()<.6 or scale.max()>1.5:
         raise ValueError("Unstable multi-session fit")
@@ -64,7 +71,19 @@ def align(walks, dest):
              gps_centers=initial,errors_before=before,errors_after=after,
              ids=np.concatenate([w.ids for w in walks]),counts=[len(w.ids) for w in walks])
     (dest/"alignment.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
+    if progress is not None:
+        progress.update(25.0, f"세션 정합 완료 (중앙 오차 {report['aligned']['median_m']*100:.1f} cm)", force=True)
     return report
+
+
+def single_cameras(walk, dest):
+    """Build camera poses and metadata for single-session mesh generation."""
+    poses = {j: walk.P[j].copy() for j in range(len(walk.ids))}
+    frames = [(walk, int(i)) for i in walk.ids]
+    scale = np.ones(len(walk.ids), dtype=np.float64)
+    report = dict(sessions=[walk.name], mode="single_session")
+    (dest / "alignment.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return poses, frames, scale
 
 
 def make_cameras(walks, dest):
@@ -82,6 +101,7 @@ def make_cameras(walks, dest):
 
 
 _REMAP_CACHE = {}
+_REMAP_LOCK = threading.Lock()
 
 
 def raster(w,i,shape,K):
@@ -90,27 +110,32 @@ def raster(w,i,shape,K):
     if bgr is None:
         raise OSError(f"Missing frame {w.name} / {i}")
     key = (w.name, w.shape, w.K.tobytes(), w.dist.tobytes(), shape, K.tobytes())
-    cached = _REMAP_CACHE.get(key)
+    with _REMAP_LOCK:
+        cached = _REMAP_CACHE.get(key)
     if cached is None:
         mx,my = cv2.initUndistortRectifyMap(w.K,w.dist,None,K,shape[::-1],cv2.CV_32FC1)
         h,width = w.shape
         mask = (mx>=0)&(my>=0)&(mx<width-1)&(my<h-1)
         cached = (mx, my, mask)
-        _REMAP_CACHE[key] = cached
+        with _REMAP_LOCK:
+            _REMAP_CACHE[key] = cached
     mx, my, mask = cached
     h,width = w.shape
     image = cv2.resize(bgr,(width,h),interpolation=cv2.INTER_AREA)
     return cv2.cvtColor(cv2.remap(image,mx,my,cv2.INTER_LINEAR),cv2.COLOR_BGR2RGB),mask
 
 
-def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max_depth_m=9.0):
+def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max_depth_m=8.5, progress=None):
     import open3d as o3d
+    o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     integration = o3d.pipelines.integration
-    sdf_trunc = 5.0 * voxel
+    sdf_trunc = 3.2 * voxel
     volume = integration.ScalableTSDFVolume(voxel_length=voxel,sdf_trunc=sdf_trunc,
         color_type=integration.TSDFVolumeColorType.RGB8,depth_sampling_stride=1)
     observations = []
-    for k,(w,i) in enumerate(frames):
+
+    def prepare_frame(k):
+        w, i = frames[k]
         if depths_mm is not None and K_list is not None:
             z = depths_mm[k].astype(np.float32) * np.float32(1e-3)
             K = K_list[k]
@@ -124,30 +149,36 @@ def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max
         image,mask = raster(w,i,z.shape,K)
         z[~mask] = 0.
         z[z > max_depth_m] = 0.
-        observations.append(int(np.count_nonzero(z)))
-        if not observations[-1]:
-            continue
-        camera = o3d.camera.PinholeCameraIntrinsic(z.shape[1],z.shape[0],K[0,0],K[1,1],K[0,2],K[1,2])
-        extrinsic = np.eye(4)
-        extrinsic[:3] = poses[k]
-        img_o3d = o3d.geometry.Image(image)
-        rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-            img_o3d,o3d.geometry.Image(z),depth_scale=1.,
-            depth_trunc=float(z.max())*1.01,convert_rgb_to_intensity=False)
-        volume.integrate(rgbd,camera,extrinsic)
-        # Double-weight close observations (<= 4 m) so noisy far rays do not carve nearby structures.
-        near_mask = (z > 0.0) & (z <= 4.0)
-        if near_mask.any():
-            z_near = np.where(near_mask, z, np.float32(0.0))
-            rgbd_near = o3d.geometry.RGBDImage.create_from_color_and_depth(
-                img_o3d,o3d.geometry.Image(z_near),depth_scale=1.,
-                depth_trunc=4.05,convert_rgb_to_intensity=False)
-            volume.integrate(rgbd_near,camera,extrinsic)
-        if k%100==0:
-            print(f"[TSDF] {k}/{len(frames)}",flush=True)
+        return z, K, image
+
+    n = len(frames)
+    prefetch = 16
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        pending = [pool.submit(prepare_frame, k) for k in range(min(n, prefetch))]
+        for k in range(n):
+            z, K, image = pending[k % prefetch].result()
+            if k + prefetch < n:
+                pending[k % prefetch] = pool.submit(prepare_frame, k + prefetch)
+            observations.append(int(np.count_nonzero(z)))
+            if not observations[-1]:
+                continue
+            camera = o3d.camera.PinholeCameraIntrinsic(z.shape[1],z.shape[0],K[0,0],K[1,1],K[0,2],K[1,2])
+            extrinsic = np.eye(4)
+            extrinsic[:3] = poses[k]
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                o3d.geometry.Image(image),o3d.geometry.Image(z),depth_scale=1.,
+                depth_trunc=float(z.max())*1.01,convert_rgb_to_intensity=False)
+            volume.integrate(rgbd,camera,extrinsic)
+            if progress is not None:
+                progress.update(45.0 + 22.0 * (k + 1) / n, f"TSDF 통합 {k + 1}/{n}")
+            elif k%100==0:
+                print(f"[TSDF] {k}/{n}",flush=True)
+    if progress is not None:
+        progress.update(68.0, "메시 추출 및 정리", force=True)
     mesh = volume.extract_triangle_mesh()
     del volume
-    print("[TSDF] raw faces",len(mesh.triangles),flush=True)
+    if progress is None:
+        print("[TSDF] raw faces",len(mesh.triangles),flush=True)
     if not mesh.has_triangles():
         raise ValueError("No surfaces were reconstructed")
     labels,sizes,_ = mesh.cluster_connected_triangles()
@@ -167,6 +198,7 @@ def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max
 def filter_components(mesh, cloud, geometry, poses, frames, scale, views, depths_mm=None, K_list=None):
     """Keep the main surface plus disconnected components backed by multi-view depth evidence."""
     import open3d as o3d
+    o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     from scipy.spatial import cKDTree
     labels, counts, areas = mesh.cluster_connected_triangles()
     labels = np.asarray(labels)
@@ -325,21 +357,28 @@ def texture_views(poses, frames, limit=240):
     return views
 
 
-def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, options, depths_mm=None, K_list=None):
+def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, options, depths_mm=None, K_list=None, progress=None):
     import open3d as o3d
+    o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     from mesh.texture import save_textured_mesh
     eval_views = texture_views(poses, frames, 240)
     if options.get("remove_disconnected", False):
+        if progress is not None:
+            progress.update(71.0, "근거 기반 조각 필터링", force=True)
         cloud = filter_components(
             mesh, cloud, geometry, poses, frames, scale, eval_views, depths_mm=depths_mm, K_list=K_list
         )
     if len(mesh.triangles) > 1600000:
+        if progress is not None:
+            progress.update(75.0, "메시 단순화", force=True)
         mesh = mesh.simplify_quadric_decimation(1600000, boundary_weight=4.)
         mesh.compute_vertex_normals()
         if "connectivity" in geometry:
             geometry["connectivity"]["kept_original_faces"] = int(len(mesh.triangles))
     completion = options.get("surface_completion", {})
     if completion.get("enabled", False):
+        if progress is not None:
+            progress.update(77.0, "표면 보완", force=True)
         from mesh.surface_completion import complete_surface
         geometry["surface_completion"] = complete_surface(
             mesh, completion, poses, frames, scale, eval_views, raster,
@@ -347,6 +386,17 @@ def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, optio
         )
         if "connectivity" in geometry:
             geometry["connectivity"]["kept_added_faces"] = int(geometry["surface_completion"]["added_faces"])
+    post_opts = options.get("post_refine", {})
+    if post_opts.get("enabled", True):
+        from mesh.post_refine import refine_mesh
+        geometry["post_refine"] = refine_mesh(
+            mesh, poses=poses, frames=frames, scale=scale, views=eval_views,
+            depths_mm=depths_mm, K_list=K_list, dest=dest, options=post_opts, progress=progress,
+        )
+        cloud = o3d.geometry.PointCloud()
+        cloud.points = mesh.vertices
+        cloud.colors = mesh.vertex_colors
+        cloud.normals = mesh.vertex_normals
     geometry["boundary"] = boundary_stats(mesh)
     geometry["surface_points"] = len(cloud.points)
     if not o3d.io.write_point_cloud(str(dest/"surface_points.ply"),cloud):
@@ -355,42 +405,73 @@ def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, optio
         raise OSError("Unable to write merged surface")
     geometry["triangles"] = len(mesh.triangles)
     (dest/"geometry.json").write_text(json.dumps(geometry,indent=2),encoding="utf-8")
-    print("[Mesh]",geometry,flush=True)
+    if progress is None:
+        print("[Mesh]",geometry,flush=True)
     target = walks[0]
     def load(k):
         walk,i = frames[k]
         return raster(walk,i,target.shape,target.K)
     views = eval_views
-    print(f"[Texture] {len(views)} views",flush=True)
-    save_textured_mesh(mesh,poses,target.K,views,load,dest/"surface_textured.glb",z_up=True)
+    chosen_set = set(views)
+    rest = [k for k in range(len(frames)) if k not in chosen_set]
+    extra_views = [rest[j] for j in np.linspace(0, len(rest) - 1, min(240, len(rest)), dtype=int)] if rest else []
+    if progress is not None:
+        progress.update(80.0, f"텍스처 매핑 ({len(views)}시점)", force=True)
+    else:
+        print(f"[Texture] {len(views)} views",flush=True)
+    textured_faces, total_faces = save_textured_mesh(
+        mesh, poses, target.K, views, load, dest/"surface_textured.glb", z_up=True, progress=progress,
+        extra_views=extra_views,
+    )
     report = dict(status="complete", units="m", ply_up="Z", glb_up="Y",
                   alignment=json.loads((dest/"alignment.json").read_text(encoding="utf-8")),
                   geometry=geometry,
                   texture_views={k:[frames[k][0].name,int(frames[k][1])] for k in views})
     (dest/"result.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
-    print(f"[Complete] {dest}",flush=True)
+    if progress is not None:
+        tex_pct = 100.0 * textured_faces / max(total_faces, 1)
+        progress.done(f"삼각형 {len(mesh.triangles):,}면 | 텍스처 {tex_pct:.1f}% -> {dest}")
+    else:
+        print(f"[Complete] {dest}",flush=True)
 
 
 def main():
     from mesh.depth_recovery import prepare_merged_depths
-    cfg, _ = settings()
+    cfg, output = settings()
     names = session_names(cfg)
-    if not names:
-        raise ValueError("config.json에서 multi_session.enabled를 켜세요.")
+    prog = StageProgress("mesh")
     walks = []
-    for name in names:
-        walks.append(Walk(name,walks[0].origin if walks else None))
-    dest = merged_root(cfg)/datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    if names:
+        require_gps = len(names) >= 2
+        for name in names:
+            walks.append(Walk(name, walks[0].origin if walks else None, require_gps=require_gps))
+        dest = merged_root(cfg)/datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        options = cfg["multi_session"]
+    else:
+        walks.append(Walk(output.name, require_gps=False))
+        dest = output / "mesh" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        options = {
+            "remove_disconnected": True,
+            "surface_completion": {"enabled": True, "grid_m": 0.035, "max_span_m": 2.6},
+            **cfg.get("multi_session", {}),
+        }
     dest.mkdir(parents=True)
-    print(f"[Output] {dest}",flush=True)
-    align(walks,dest)
-    poses,frames,scale = make_cameras(walks,dest)
-    depths_mm, K_list, recovery_stats = prepare_merged_depths(poses, frames, scale)
-    mesh, cloud, geometry = integrate(poses, frames, scale, depths_mm=depths_mm, K_list=K_list)
+    if len(walks) >= 2:
+        prog.update(0.0, f"세션 {len(walks)}개 정합 -> {dest.name}", force=True)
+        align(walks, dest, progress=prog)
+        poses, frames, scale = make_cameras(walks, dest)
+    else:
+        prog.update(5.0, f"단일 세션 {walks[0].name} -> {dest.name}", force=True)
+        poses, frames, scale = single_cameras(walks[0], dest)
+    depths_mm, K_list, recovery_stats = prepare_merged_depths(poses, frames, scale, raster=raster, progress=prog)
+    voxel = 0.028 if depths_mm and max(depths_mm[0].shape) >= 960 else 0.035
+    mesh, cloud, geometry = integrate(
+        poses, frames, scale, depths_mm=depths_mm, K_list=K_list, voxel=voxel, progress=prog
+    )
     geometry["depth_recovery"] = recovery_stats
     finish_merge(
-        walks, dest, poses, frames, scale, mesh, cloud, geometry, cfg["multi_session"],
-        depths_mm=depths_mm, K_list=K_list,
+        walks, dest, poses, frames, scale, mesh, cloud, geometry, options,
+        depths_mm=depths_mm, K_list=K_list, progress=prog,
     )
 
 

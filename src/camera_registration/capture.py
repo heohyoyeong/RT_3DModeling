@@ -77,6 +77,6 @@ class Capture:
         return cv2.perspectiveTransform(uv.reshape(-1, 1, 2), H).reshape(-1, 2)
 
     def cache(self, output, key, opts, anchors):
-        spec = [key, opts, anchors, self.focal_ratio, self.stats["rotation_deg"]]
+        spec = [key, opts, anchors, self.focal_ratio, self.stats["rotation_deg"], "gps_loop_v3_sift3k"]
         digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
         return output/"camera_registration"/"sfm_cache"/digest

@@ -1,8 +1,15 @@
 """Orient a single rigid reconstruction with gravity and estimate a local metre scale."""
 from pathlib import Path
+import os
 
 import numpy as np
+os.environ.setdefault("GLOG_minloglevel", "2")
 import pycolmap as pc
+
+pc.logging.minloglevel = pc.logging.ERROR
+pc.logging.stderrthreshold = pc.logging.ERROR
+pc.logging.alsologtostderr = False
+pc.logging.logtostderr = False
 from scipy.spatial.transform import Rotation, Slerp
 
 from camera_registration.capture import columns, read_csv
@@ -24,7 +31,7 @@ def fit_horizontal(x, y):
     return abs(z), np.angle(z), errors
 
 
-def align(model, capture):
+def align(model, capture, verbose=False):
     cameras = {int(Path(im.name).stem):im for im in model.images.values() if im.has_pose}
     ids = sorted(cameras)
     centers = np.array([cameras[i].projection_center() for i in ids])
@@ -68,5 +75,6 @@ def align(model, capture):
         residual = scaled[:,2]-baro
         capture.stats.update(baro_relative_rmse_m=float(np.std(residual)),
                              baro_range_m=float(np.ptp(baro)))
-    print("[Sensors]",capture.stats,flush=True)
+    if verbose:
+        print("[Sensors]",capture.stats,flush=True)
     model.transform(pc.Sim3d(float(scale),pc.Rotation3d(world),-scale*(world@centers[0])))

@@ -1,6 +1,13 @@
 """Visual-inertial adjustment of a walking session using COLMAP feature tracks."""
+import os
 import numpy as np
+os.environ.setdefault("GLOG_minloglevel", "2")
 import pycolmap as pc
+
+pc.logging.minloglevel = pc.logging.ERROR
+pc.logging.stderrthreshold = pc.logging.ERROR
+pc.logging.alsologtostderr = False
+pc.logging.logtostderr = False
 from scipy import sparse
 from scipy.integrate import cumulative_trapezoid
 from scipy.ndimage import gaussian_filter1d
@@ -107,7 +114,7 @@ def cross_matrix(x):
     z=np.zeros(len(a))
     return np.stack([z,-c,b,c,z,-a,-b,a,z],axis=1).reshape(-1,3,3)
 
-def solve(t,gyro,gps,inertial,which,group,centers,rays,focal):
+def solve(t,gyro,gps,inertial,which,group,centers,rays,focal,verbose=False):
     n=len(t)
     A,b=priors(t,gps,inertial)
     sensor=(A.T@A).tocsc()
@@ -173,10 +180,11 @@ def solve(t,gyro,gps,inertial,which,group,centers,rays,focal):
         factor=.75 if it<5 else .95
         position+=factor*update[0]
         rotation=Rotation.from_rotvec(factor*update[1]).as_matrix()@rotation
-        print("[VIO]",it,np.percentile(errors,[50,90]).round(2),
-              "step",np.linalg.norm(update[0],axis=1).max().round(4),
-              "pos",np.std(position-gps,axis=0).round(3),
-              "angles",np.rad2deg(abs(omega).max(axis=0)).round(2),flush=True)
+        if verbose:
+            print("[VIO]",it,np.percentile(errors,[50,90]).round(2),
+                  "step",np.linalg.norm(update[0],axis=1).max().round(4),
+                  "pos",np.std(position-gps,axis=0).round(3),
+                  "angles",np.rad2deg(abs(omega).max(axis=0)).round(2),flush=True)
         if it>12 and np.max(abs(update))<1e-4:
             break
     return position,rotation

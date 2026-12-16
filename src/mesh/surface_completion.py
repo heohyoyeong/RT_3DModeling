@@ -2,6 +2,8 @@
 import cv2
 import numpy as np
 import open3d as o3d
+
+o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 from scipy.ndimage import distance_transform_edt
 from scipy.spatial import Delaunay, QhullError, cKDTree
 

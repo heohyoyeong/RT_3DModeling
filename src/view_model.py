@@ -31,30 +31,31 @@ def merged_model(cfg):
     raise FileNotFoundError(f"설정한 촬영 목록에 맞는 통합 결과가 없습니다. {root} / {run}")
 
 
-def latest_mesh(output):
-    manifest = output / "pointcloud" / "depth_cache" / "manifest.json"
-    current = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else None
-    for marker in sorted((output / "mesh").glob("*/result.json"), reverse=True):
+def single_mesh_dir(output):
+    for marker in sorted((output / "mesh").glob("*/result.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True):
         try:
-            result = json.loads(marker.read_text(encoding="utf-8"))
+            report = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        surface = marker.parent / "surface.ply"
-        if result.get("status") != "complete" or not surface.is_file():
-            continue
-        if current and any(result.get(k) != current.get(k) for k in ("pointcloud_sha256", "input_signature")):
-            continue
-        return surface
-    raise FileNotFoundError("현재 점군에 해당하는 완성된 메시가 없습니다.")
+        if (report.get("status") == "complete"
+                and (marker.parent / "surface_points.ply").is_file()
+                and (marker.parent / "surface.ply").is_file()):
+            return marker.parent
+    return None
 
 
 def main():
     cfg, output = settings()
     options = cfg.get("viewer", {})
     merged = merged_model(cfg)
+    single_dir = None if merged else single_mesh_dir(output)
+    mesh_dir = merged or single_dir
     if merged:
         print(f"[통합 모델] {merged}", flush=True)
-        path = merged/"surface_points.ply"
+        path = merged / "surface_points.ply"
+    elif single_dir:
+        print(f"[단일 모델] {single_dir}", flush=True)
+        path = single_dir / "surface_points.ply"
     else:
         path = output / "pointcloud" / "object_points.ply"
     cloud = o3d.io.read_point_cloud(str(path))
@@ -77,8 +78,11 @@ def main():
     def show_mesh(_):
         nonlocal mesh
         if mesh is None:
+            if not mesh_dir:
+                print("생성된 메시가 없습니다. mesh 단계를 실행하세요.")
+                return False
             try:
-                surface = merged/"surface.ply" if merged else latest_mesh(output)
+                surface = mesh_dir / "surface.ply"
                 candidate = o3d.io.read_triangle_mesh(str(surface))
                 if not candidate.has_triangles():
                     raise ValueError(f"삼각형이 없는 메시입니다: {surface}")

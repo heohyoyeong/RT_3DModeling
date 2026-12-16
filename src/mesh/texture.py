@@ -1,4 +1,5 @@
 """Assign visible registered photographs to the existing triangles and export GLB."""
+from concurrent.futures import ThreadPoolExecutor
 import os
 import tempfile
 from pathlib import Path
@@ -6,6 +7,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 import open3d as o3d
+
+o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 import trimesh
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
@@ -34,9 +37,11 @@ def choose_sources(scores, adjacency, normals):
     # A patch can only expand into a triangle that passed that photo's checks.
     # Switching adjacent triangles to one label together never adds a cut between them.
     rows = np.arange(len(labels))
+    active_cols = np.flatnonzero((scores > 0).any(axis=0))
+    min_change = max(10, int(0.0005 * len(labels)))
     for _ in range(8):
         changed = 0
-        for k in range(scores.shape[1]):
+        for k in active_cols:
             candidates = rows[(scores[:, k] > 0) & (labels != k)]
             if not len(candidates):
                 continue
@@ -49,7 +54,7 @@ def choose_sources(scores, adjacency, normals):
             switches = candidates[improve > 1e-5]
             labels[switches] = k
             changed += len(switches)
-        if not changed:
+        if changed < min_change:
             break
     return labels
 
@@ -103,7 +108,62 @@ def corrected_photo(rgb, mask, samples):
     return rgb[near[0], near[1]]
 
 
-def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
+def _score_view_faces(pose, K, mask, mask_cache, vertices, faces, centers, face_normals, scene, face_subset=None):
+    """Score visible triangles from a single camera pose (shared by primary and fallback passes)."""
+    mkey = mask.tobytes()
+    cached_mask = mask_cache.get(mkey)
+    if cached_mask is None:
+        safe = cv2.erode(
+            mask.astype(np.uint8),
+            np.ones((3, 3), np.uint8),
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        clearance = cv2.distanceTransform(safe, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+        cached_mask = (safe, clearance)
+        mask_cache[mkey] = cached_mask
+    safe, clearance = cached_mask
+
+    h, w = mask.shape
+    uv, z = project(vertices, pose, K)
+    inside = (z > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < w - 1) & (uv[:, 1] >= 0) & (uv[:, 1] < h - 1)
+    pixels = np.rint(uv[inside]).astype(int)
+    inside[inside] = safe[pixels[:, 1], pixels[:, 0]] != 0
+
+    if face_subset is None:
+        candidates = np.flatnonzero(inside[faces].all(axis=1))
+    else:
+        candidates = face_subset[inside[faces[face_subset]].all(axis=1)]
+    if not len(candidates):
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+
+    origin = -pose[:, :3].T @ pose[:, 3]
+    out_ids, out_scores = [], []
+    for start in range(0, len(candidates), 65536):
+        ids = candidates[start:start + 65536]
+        corners = uv[faces[ids]]
+        mid = np.rint(corners.mean(axis=1)).astype(int)
+        radius = np.linalg.norm(corners - mid[:, None, :], axis=2).max(axis=1)
+        ids = ids[clearance[mid[:, 1], mid[:, 0]] > radius + 0.75]
+        if not len(ids):
+            continue
+        direction = centers[ids] - origin
+        distance = np.linalg.norm(direction, axis=1)
+        score = np.abs(np.einsum("ij,ij->i", direction, face_normals[ids])) / np.maximum(distance, 1e-10) ** 3
+        rays = np.column_stack((np.broadcast_to(origin, direction.shape), direction)).astype(np.float32)
+        ray_hit = scene.cast_rays(o3d.core.Tensor(rays))
+        hits = ray_hit["primitive_ids"].numpy()
+        t_hit = ray_hit["t_hit"].numpy()
+        visible = (hits == ids) | (t_hit >= 0.992)
+        if visible.any():
+            out_ids.append(ids[visible])
+            out_scores.append(score[visible])
+    if not out_ids:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
+    return np.concatenate(out_ids), np.concatenate(out_scores).astype(np.float32)
+
+
+def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, progress=None, extra_views=None):
     vertices = np.asarray(mesh.vertices)
     faces = np.asarray(mesh.triangles)
     normals = np.asarray(mesh.vertex_normals)
@@ -115,51 +175,70 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
     scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
     if not views:
         raise ValueError("텍스처에 사용할 등록 시점이 없습니다.")
+    unique_views = [int(v) for v in views]
+    workers = min(8, os.cpu_count() or 4)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        photos = dict(zip(unique_views, pool.map(load, unique_views)))
+    def get_photo(i):
+        return photos[int(i)]
+
+    mask_cache = {}
     scores = np.zeros((len(faces), len(views)), dtype=np.float32)
     for column, i in enumerate(views):
-        pose = poses[i]
-        _, mask = load(i)
-        safe = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8),
-                         borderType=cv2.BORDER_CONSTANT, borderValue=0)
-        clearance = cv2.distanceTransform(safe, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
-        h, w = mask.shape
-        uv, z = project(vertices, pose, K)
-        inside = ((z > 0) & (uv[:, 0] >= 0) & (uv[:, 0] < w - 1)
-                  & (uv[:, 1] >= 0) & (uv[:, 1] < h - 1))
-        pixels = np.rint(uv[inside]).astype(int)
-        inside[inside] = safe[pixels[:, 1], pixels[:, 0]] != 0
-        candidates = np.flatnonzero(inside[faces].all(axis=1))
-        origin = -pose[:, :3].T @ pose[:, 3]
-        for start in range(0, len(candidates), 65536):
-            ids = candidates[start:start + 65536]
-            corners = uv[faces[ids]]
-            mid = np.rint(corners.mean(axis=1)).astype(int)
-            radius = np.linalg.norm(corners - mid[:, None, :], axis=2).max(axis=1)
-            # All three vertices may be foreground while the face spans a mask hole.
-            ids = ids[clearance[mid[:, 1], mid[:, 0]] > radius + 0.75]
-            if not len(ids):
-                continue
-            direction = centers[ids] - origin
-            distance = np.linalg.norm(direction, axis=1)
-            # Prefer near, frontal views (high projected sampling density).
-            score = np.abs(np.einsum("ij,ij->i", direction, face_normals[ids])) / np.maximum(distance, 1e-10)**3
-            # A ray aimed exactly at the centroid must hit this triangle first.
-            rays = np.column_stack((np.broadcast_to(origin, direction.shape), direction)).astype(np.float32)
-            ray_hit = scene.cast_rays(o3d.core.Tensor(rays))
-            hits = ray_hit["primitive_ids"].numpy()
-            t_hit = ray_hit["t_hit"].numpy()
-            visible = (hits == ids) | (t_hit >= 0.992)
-            scores[ids[visible], column] = score[visible]
+        _, mask = get_photo(i)
+        vis_ids, vis_scores = _score_view_faces(
+            poses[i], K, mask, mask_cache, vertices, faces, centers, face_normals, scene
+        )
+        if len(vis_ids):
+            scores[vis_ids, column] = vis_scores
+        if progress is not None:
+            progress.update(80.0 + 12.0 * (column + 1) / len(views), f"텍스처 시점 점수 {column + 1}/{len(views)}")
+
+    if progress is not None:
+        progress.update(93.0, "텍스처 그래프 및 타일 생성", force=True)
 
     adjacency, edges = trimesh.graph.face_adjacency(faces=faces, return_edges=True)
     columns = choose_sources(scores, adjacency, face_normals)
     source = np.where(columns >= 0, np.asarray(views)[columns], -1)
     del scores
+
+    missing_faces = np.flatnonzero(source < 0)
+    if extra_views is not None and len(missing_faces):
+        extra = [int(v) for v in extra_views if int(v) not in photos]
+        if len(extra) > 240:
+            extra = [extra[j] for j in np.linspace(0, len(extra) - 1, 240, dtype=int)]
+        if extra:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                photos.update(zip(extra, pool.map(load, extra)))
+            best_score = np.zeros(len(faces), dtype=np.float32)
+            best_view = np.full(len(faces), -1, dtype=np.int32)
+            for v_id in extra:
+                _, mask = photos[v_id]
+                vis_ids, vis_scores = _score_view_faces(
+                    poses[v_id], K, mask, mask_cache, vertices, faces, centers, face_normals, scene,
+                    face_subset=missing_faces,
+                )
+                if not len(vis_ids):
+                    continue
+                better = vis_scores > best_score[vis_ids]
+                if better.any():
+                    upd = vis_ids[better]
+                    best_score[upd] = vis_scores[better]
+                    best_view[upd] = v_id
+            recovered = best_view[missing_faces] >= 0
+            if recovered.any():
+                rec_faces = missing_faces[recovered]
+                source[rec_faces] = best_view[rec_faces]
+            used_set = set(np.unique(source).tolist())
+            for v_id in extra:
+                if v_id not in used_set:
+                    photos.pop(v_id, None)
+
     if not (source >= 0).any():
         raise ValueError("원본 사진에서 가시성이 확인된 삼각형이 없습니다.")
     model = trimesh.Scene()
-    corrections = seam_offsets(vertices, colors, edges, adjacency, source, poses, K, load)
-    for i in np.unique(source):
+    corrections = seam_offsets(vertices, colors, edges, adjacency, source, poses, K, get_photo)
+    def build_part(i):
         subset = faces[source == i]
         used, local = np.unique(subset.ravel(), return_inverse=True)
         part = trimesh.Trimesh(vertices=vertices[used], faces=local.reshape(-1, 3),
@@ -167,7 +246,7 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
         if i < 0:
             part.visual.vertex_colors = colors[used]
         else:
-            rgb, mask = load(int(i))
+            rgb, mask = get_photo(i)
             uv, _ = project(vertices[used], poses[i], K)
             # Crop unused pixels; the GLB embeds the object texture only.
             x, y = np.floor(uv.min(axis=0)).astype(int)
@@ -181,7 +260,14 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
                 baseColorTexture=Image.fromarray(tile), metallicFactor=0, roughnessFactor=1,
                 doubleSided=True)
             part.visual = trimesh.visual.TextureVisuals(uv=uv, material=material)
+        return i, part
+
+    unique_sources = [int(i) for i in np.unique(source)]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        parts = list(pool.map(build_part, unique_sources))
+    for i, part in parts:
         model.add_geometry(part, geom_name=f"frame_{i}")
+    del photos
     if z_up:
         # glTF viewers use +Y for up. Keep the PLY and camera data Z-up.
         model.apply_transform(trimesh.transformations.rotation_matrix(-np.pi/2, [1,0,0]))
@@ -193,4 +279,6 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False):
         os.replace(path, destination)
     finally:
         path.unlink(missing_ok=True)
-    print(f"[텍스처] 사진 적용 {np.count_nonzero(source >= 0):,}/{len(faces):,}면 / {destination}", flush=True)
+    if progress is None:
+        print(f"[텍스처] 사진 적용 {np.count_nonzero(source >= 0):,}/{len(faces):,}면 / {destination}", flush=True)
+    return int(np.count_nonzero(source >= 0)), int(len(faces))
