@@ -12,16 +12,23 @@ o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common.data_io import input_signature, load_context, settings, sha256
-from gomvs_backend import REVISION, fuse_cached, reconstruct
+from pointcloud.gomvs_backend import REVISION, fuse_cached, reconstruct
 
 
 def view_graph(objects, poses, count):
     """Select comparison source views per anchor using shared SfM track parallax."""
     centers = {i: -poses[i][:3, :3].T @ poses[i][:3, 3] for i in objects}
+    # Index real observations, so long routes never compare unrelated frame pairs.
+    observers = {}
+    for i, points in objects.items():
+        for track in points:
+            observers.setdefault(track, []).append(i)
     graph = {}
     for i, points in objects.items():
         scores = []
-        for j in objects.keys() - {i}:
+        candidates = {j for track in points for j in observers[track]}
+        candidates.discard(i)
+        for j in candidates:
             common = points.keys() & objects[j].keys()
             if not common:
                 continue
@@ -80,8 +87,13 @@ def main():
         depth_workspace = previous.get("depth_workspace", previous["workspace"])
         if Path(depth_workspace).name != depth_workspace:
             raise ValueError("잘못된 깊이 캐시 경로")
-        cloud = fuse_cached(graph, poses, K, shape, load, opts, cache.parent / depth_workspace, cache, objects)
+        source = cache.parent / depth_workspace
+        reuse = all((source / f"{i:06d}.npz").is_file() and
+                    (source / f"{i:06d}_normal.npy").is_file() for i in graph)
+    if reuse:
+        cloud = fuse_cached(graph, poses, K, shape, load, opts, source, cache, objects)
     else:
+        depth_workspace = key_run
         cloud = reconstruct(graph, objects, poses, K, shape, load, opts, cache)
 
     if not cloud.has_points():

@@ -229,7 +229,7 @@ class ConvBn3D(nn.Module):
         return self.bn(self.conv(x))
 
 
-def homo_warping(src_fea, src_proj, ref_proj, depth_values):
+def homo_warping(src_fea, src_proj, ref_proj, depth_values, ref_inverse=None):
     # src_fea: [B, C, H, W]
     # src_proj: [B, 4, 4]
     # ref_proj: [B, 4, 4]
@@ -240,7 +240,7 @@ def homo_warping(src_fea, src_proj, ref_proj, depth_values):
     height, width = src_fea.shape[2], src_fea.shape[3]
 
     with torch.no_grad():
-        proj = torch.matmul(src_proj, torch.inverse(ref_proj))
+        proj = torch.matmul(src_proj, torch.inverse(ref_proj) if ref_inverse is None else ref_inverse)
         rot = proj[:, :3, :3]  # [B,3,3]
         trans = proj[:, :3, 3:4]  # [B,3,1]
 
@@ -251,9 +251,8 @@ def homo_warping(src_fea, src_proj, ref_proj, depth_values):
         xyz = torch.stack((x, y, torch.ones_like(x)))  # [3, H*W]
         xyz = torch.unsqueeze(xyz, 0).repeat(batch, 1, 1)  # [B, 3, H*W]
         rot_xyz = torch.matmul(rot, xyz)  # [B, 3, H*W]
-        rot_depth_xyz = rot_xyz.unsqueeze(2).repeat(1, 1, num_depth, 1) * depth_values.view(batch, 1, num_depth,
-                                                                                            -1)  # [B, 3, Ndepth, H*W]
-        proj_xyz = rot_depth_xyz + trans.view(batch, 3, 1, 1)  # [B, 3, Ndepth, H*W]
+        rot_depth_xyz = rot_xyz.unsqueeze(2) * depth_values.view(batch, 1, num_depth, -1)  # [B, 3, Ndepth, H*W]
+        proj_xyz = rot_depth_xyz.add_(trans.view(batch, 3, 1, 1))  # [B, 3, Ndepth, H*W]
         invalid = (proj_xyz[:, 2:3, :, :]<1e-6).squeeze(1) # [B, Ndepth, H*W]
         proj_xy = proj_xyz[:, :2, :, :] / (proj_xyz[:, 2:3, :, :])  # [B, 2, Ndepth, H*W]
         proj_x_normalized = proj_xy[:, 0, :, :] / ((width - 1) / 2) - 1
@@ -492,7 +491,7 @@ def get_depth_range_samples(cur_depth, ndepth, depth_inteval_pixel, device, dtyp
             new_interval = (cur_depth_max - cur_depth_min) / (ndepth - 1)  # (B, )  Shouldn't cal this if we use inverse depth
             depth_range_samples = cur_depth_min.unsqueeze(1) + (torch.arange(0, ndepth, device=device, dtype=dtype,
                                                                         requires_grad=False).reshape(1, -1) * new_interval.unsqueeze(1)) #(B, D)
-            depth_range_samples = depth_range_samples.unsqueeze(-1).unsqueeze(-1).repeat(1, 1, shape[1], shape[2]) #(B, D, H, W)
+            depth_range_samples = depth_range_samples.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, shape[1], shape[2]) #(B, D, H, W)
         else:
             # When use inverse_depth for T&T
             depth_range_samples = cur_depth.repeat(1, 1, shape[1], shape[2]) #(B, D, H, W)
@@ -501,4 +500,3 @@ def get_depth_range_samples(cur_depth, ndepth, depth_inteval_pixel, device, dtyp
         depth_range_samples = get_cur_depth_range_samples(cur_depth, ndepth, depth_inteval_pixel, shape, max_depth, min_depth)
 
     return depth_range_samples
-

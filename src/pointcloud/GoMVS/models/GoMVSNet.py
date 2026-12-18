@@ -67,13 +67,17 @@ class DepthNet(nn.Module):
         similarity_sum = 0
         pixel_wise_weight_sum = 1e-5
 
+        ref_proj_new = ref_proj[:, 0].clone()
+        ref_proj_new[:, :3, :4] = torch.matmul(ref_proj[:, 1, :3, :3], ref_proj[:, 0, :3, :4])
+        ref_inverse = torch.inverse(ref_proj_new)
         for i, (src_fea, src_proj) in enumerate(zip(src_features, src_projs)): # src_fea: [B, C, H, W]
             src_proj_new = src_proj[:, 0].clone() # [B, 4, 4]
             src_proj_new[:, :3, :4] = torch.matmul(src_proj[:, 1, :3, :3], src_proj[:, 0, :3, :4])
-            ref_proj_new = ref_proj[:, 0].clone() # [B, 4, 4]
-            ref_proj_new[:, :3, :4] = torch.matmul(ref_proj[:, 1, :3, :3], ref_proj[:, 0, :3, :4])
-            warped_volume = homo_warping(src_fea, src_proj_new, ref_proj_new, depth_values)
-            similarity = (warped_volume * ref_feature.unsqueeze(2)).mean(1, keepdim=True)
+            warped_volume = homo_warping(src_fea, src_proj_new, ref_proj_new, depth_values, ref_inverse)
+            if self.training:
+                similarity = (warped_volume * ref_feature.unsqueeze(2)).mean(1, keepdim=True)
+            else:
+                similarity = warped_volume.mul_(ref_feature.unsqueeze(2)).mean(1, keepdim=True)
 
             if view_weights == None:
                 view_weight = self.pixel_wise_net(similarity) # [B, 1, H, W]
@@ -146,16 +150,15 @@ class GoMVS(nn.Module):
 
         self.DepthNet = DepthNet()
 
-    def forward(self, imgs, proj_matrices, depth_values, normal_mono=None):
+    def forward(self, imgs, proj_matrices, depth_values, normal_mono=None, features=None):
         depth_min = float(depth_values[0, 0].cpu().numpy())
         depth_max = float(depth_values[0, -1].cpu().numpy())
         depth_interval = (depth_max - depth_min) / depth_values.size(1)
 
-        # step 1. feature extraction
-        features = []
-        for nview_idx in range(imgs.size(1)):
-            img = imgs[:, nview_idx]
-            features.append(self.feature(img))
+        if features is None:
+            features = [self.feature(imgs[:, i]) for i in range(imgs.size(1))]
+        # Only full-resolution shape, dtype and device are needed below.
+        img = features[0]["stage3"]
 
         if self.mode == "train":
             normal_mono = F.interpolate(normal_mono.float(),

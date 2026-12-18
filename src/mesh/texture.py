@@ -28,21 +28,26 @@ def choose_sources(scores, adjacency, normals):
     alignment = np.einsum("ij,ij->i", normals[left], normals[right])
     weights = np.clip((alignment - 0.5) / 0.5, 0, 1).astype(np.float32)
     graph = csr_matrix((np.tile(weights, 2), (np.r_[left, right], np.r_[right, left])),
-                       shape=(len(scores), len(scores)))
+                       shape=(len(normals), len(normals)))
     graph.eliminate_zeros()
-    strength = scores.max(axis=1)
-    scores /= np.maximum(strength[:, None], np.finfo(scores.dtype).tiny)
-    labels = scores.argmax(axis=1).astype(np.int32)
-    labels[strength == 0] = -1
-    # A patch can only expand into a triangle that passed that photo's checks.
-    # Switching adjacent triangles to one label together never adds a cut between them.
-    rows = np.arange(len(labels))
-    active_cols = np.flatnonzero((scores > 0).any(axis=0))
+    # Only visible faces can switch to a given photo. Keep one sparse list
+    # per photo instead of scanning a dense faces x views matrix on every pass.
+    strength = np.zeros(len(normals), np.float32)
+    labels = np.full(len(normals), -1, np.int32)
+    for k, (ids, values) in enumerate(scores):
+        better = values > strength[ids]
+        chosen = ids[better]
+        labels[chosen] = k
+        strength[chosen] = values[better]
+    for ids, values in scores:
+        values /= np.maximum(strength[ids], np.finfo(np.float32).tiny)
+    current = np.ones_like(strength)
     min_change = max(10, int(0.0005 * len(labels)))
     for _ in range(8):
         changed = 0
-        for k in active_cols:
-            candidates = rows[(scores[:, k] > 0) & (labels != k)]
+        for k, (ids, values) in enumerate(scores):
+            use = (values > 0) & (labels[ids] != k)
+            candidates = ids[use]
             if not len(candidates):
                 continue
             neighbours = graph[candidates].tocoo()
@@ -50,10 +55,13 @@ def choose_sources(scores, adjacency, normals):
             gain = np.bincount(neighbours.row, weights=neighbours.data * (
                 (other == k).astype(np.int8) - (other == labels[candidates][neighbours.row])),
                 minlength=len(candidates))
-            improve = scores[candidates, k] - scores[candidates, labels[candidates]] + 0.55 * gain
-            switches = candidates[improve > 1e-5]
-            labels[switches] = k
-            changed += len(switches)
+            proposed = values[use]
+            improve = proposed - current[candidates] + 0.55 * gain
+            switch = improve > 1e-5
+            selected = candidates[switch]
+            labels[selected] = k
+            current[selected] = proposed[switch]
+            changed += len(selected)
         if changed < min_change:
             break
     return labels
@@ -88,10 +96,10 @@ def seam_offsets(vertices, colors, edges, adjacency, labels, poses, K, load):
     return offsets
 
 
-def corrected_photo(rgb, mask, samples):
+def corrected_photo(rgb, near, samples):
     if samples is not None:
         x, y, delta = samples
-        total = np.zeros(mask.shape, np.float32)
+        total = np.zeros(rgb.shape[:2], np.float32)
         count = np.zeros_like(total)
         np.add.at(total, (y, x), delta)
         np.add.at(count, (y, x), 1)
@@ -104,7 +112,6 @@ def corrected_photo(rgb, mask, samples):
         rgb = np.clip(np.rint(rgb + offset[:, :, None]), 0, 255).astype(np.uint8)
     # Extend foreground color into the sampling margin for mipmapping.
     # Never use photographed background pixels in the exported texture.
-    near = distance_transform_edt(~mask, return_distances=False, return_indices=True)
     return rgb[near[0], near[1]]
 
 
@@ -130,10 +137,7 @@ def _score_view_faces(pose, K, mask, mask_cache, vertices, faces, centers, face_
     pixels = np.rint(uv[inside]).astype(int)
     inside[inside] = safe[pixels[:, 1], pixels[:, 0]] != 0
 
-    if face_subset is None:
-        candidates = np.flatnonzero(inside[faces].all(axis=1))
-    else:
-        candidates = face_subset[inside[faces[face_subset]].all(axis=1)]
+    candidates = np.flatnonzero(inside[faces].all(axis=1))
     if not len(candidates):
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
 
@@ -144,6 +148,8 @@ def _score_view_faces(pose, K, mask, mask_cache, vertices, faces, centers, face_
         corners = uv[faces[ids]]
         mid = np.rint(corners.mean(axis=1)).astype(int)
         radius = np.linalg.norm(corners - mid[:, None, :], axis=2).max(axis=1)
+        if face_subset is not None:
+            ids = face_subset[ids]
         ids = ids[clearance[mid[:, 1], mid[:, 0]] > radius + 0.75]
         if not len(ids):
             continue
@@ -183,14 +189,13 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
         return photos[int(i)]
 
     mask_cache = {}
-    scores = np.zeros((len(faces), len(views)), dtype=np.float32)
+    scores = []
     for column, i in enumerate(views):
         _, mask = get_photo(i)
         vis_ids, vis_scores = _score_view_faces(
             poses[i], K, mask, mask_cache, vertices, faces, centers, face_normals, scene
         )
-        if len(vis_ids):
-            scores[vis_ids, column] = vis_scores
+        scores.append((vis_ids, vis_scores))
         if progress is not None:
             progress.update(80.0 + 12.0 * (column + 1) / len(views), f"텍스처 시점 점수 {column + 1}/{len(views)}")
 
@@ -202,6 +207,8 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
     source = np.where(columns >= 0, np.asarray(views)[columns], -1)
     del scores
 
+    if progress is not None:
+        progress.update(95, "미할당 면의 추가 시점 검색", force=True)
     missing_faces = np.flatnonzero(source < 0)
     if extra_views is not None and len(missing_faces):
         extra = [int(v) for v in extra_views if int(v) not in photos]
@@ -212,10 +219,15 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
                 photos.update(zip(extra, pool.map(load, extra)))
             best_score = np.zeros(len(faces), dtype=np.float32)
             best_view = np.full(len(faces), -1, dtype=np.int32)
-            for v_id in extra:
+            used = np.unique(faces[missing_faces])
+            local_faces = np.searchsorted(used, faces[missing_faces])
+            local_vertices = vertices[used]
+            for index, v_id in enumerate(extra):
+                if progress is not None:
+                    progress.update(95 + 2 * index / len(extra), f"추가 시점 {index + 1}/{len(extra)}")
                 _, mask = photos[v_id]
                 vis_ids, vis_scores = _score_view_faces(
-                    poses[v_id], K, mask, mask_cache, vertices, faces, centers, face_normals, scene,
+                    poses[v_id], K, mask, mask_cache, local_vertices, local_faces, centers, face_normals, scene,
                     face_subset=missing_faces,
                 )
                 if not len(vis_ids):
@@ -236,8 +248,15 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
 
     if not (source >= 0).any():
         raise ValueError("원본 사진에서 가시성이 확인된 삼각형이 없습니다.")
+    if progress is not None:
+        progress.update(97, "텍스처 경계 보정 및 타일 생성", force=True)
     model = trimesh.Scene()
     corrections = seam_offsets(vertices, colors, edges, adjacency, source, poses, K, get_photo)
+    # Rectification maps are shared by frames with the same camera.
+    borders = {}
+    for rgb, mask in photos.values():
+        if id(mask) not in borders:
+            borders[id(mask)] = distance_transform_edt(~mask, return_distances=False, return_indices=True)
     def build_part(i):
         subset = faces[source == i]
         used, local = np.unique(subset.ravel(), return_inverse=True)
@@ -251,7 +270,7 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
             # Crop unused pixels; the GLB embeds the object texture only.
             x, y = np.floor(uv.min(axis=0)).astype(int)
             right, bottom = np.ceil(uv.max(axis=0)).astype(int) + 1
-            photo = corrected_photo(rgb, mask, corrections.get(i))
+            photo = corrected_photo(rgb, borders[id(mask)], corrections.get(i))
             tile = photo[y:bottom, x:right].copy()
             height, width = tile.shape[:2]
             uv = (uv - [x, y] + 0.5) / [width, height]
@@ -271,6 +290,8 @@ def save_textured_mesh(mesh, poses, K, views, load, destination, z_up=False, pro
     if z_up:
         # glTF viewers use +Y for up. Keep the PLY and camera data Z-up.
         model.apply_transform(trimesh.transformations.rotation_matrix(-np.pi/2, [1,0,0]))
+    if progress is not None:
+        progress.update(99, "GLB 저장", force=True)
     payload = model.export(file_type="glb")
     with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as tmp:
         path = Path(tmp.name)

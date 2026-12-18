@@ -80,3 +80,32 @@ class Capture:
         spec = [key, opts, anchors, self.focal_ratio, self.stats["rotation_deg"], "gps_loop_v3_sift3k"]
         digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]
         return output/"camera_registration"/"sfm_cache"/digest
+
+
+def registration_current(session, cfg):
+    """Allow a depth-only rebuild when capture files and registration are unchanged."""
+    from common.data_io import ROOT, segmented_frames, video_identity
+    video = ROOT.parent / "input" / session / "video.mp4"
+    output = ROOT.parent / "output" / session
+    reg = output / "camera_registration" / "registration.npz"
+    manifest = output / "segmentation" / "frames.json"
+    if not reg.is_file() or not manifest.is_file():
+        return False
+    try:
+        stamp = reg.stat().st_mtime_ns
+        if any(p.stat().st_mtime_ns > stamp for p in video.parent.iterdir() if p.suffix in (".json", ".csv")):
+            return False
+        if json.loads(manifest.read_text(encoding="utf-8"))["identity"] != video_identity(video):
+            return False
+        frames, _, key = segmented_frames(output)
+        if any(p.stat().st_mtime_ns > stamp for p in frames):
+            return False
+        opts = cfg["registration"]
+        cap = Capture(video, manifest)
+        folder = cap.cache(output, key, opts, cap.keyframes(opts["anchor_step"]))
+        with np.load(reg) as data:
+            return (str(data["video_key"]) == key and "capture_alignment" in data
+                    and (folder / "sfm.db").is_file()
+                    and ("sfm_key" not in data or str(data["sfm_key"]) == folder.name))
+    except (OSError, KeyError, ValueError, IndexError):
+        return False

@@ -4,11 +4,10 @@
   "multi_session": {
     "enabled": true,
     "sessions": [
-      "session_20261215_100332",
-      "session_20261215_110322",
       "session_20261215_134317"
     ],
     "reuse_existing": true,
+    "reuse_mesh": true,
     "output_dir": "../output/merged",
     "remove_disconnected": true,
     "surface_completion": {

@@ -307,8 +307,14 @@ def prepare_merged_depths(poses, frames, scale, raster=None, max_depth_m=9.5, pr
         return K, encode_mm(ver), encode_mm(raw_cand), sky
 
     workers = min(8, os.cpu_count() or 4)
+    start = 5 if len(session_map) == 1 else 22
+    loaded = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        loaded = list(pool.map(load_frame, range(len(frames))))
+        for item in pool.map(load_frame, range(len(frames))):
+            loaded.append(item)
+            if progress is not None:
+                progress.update(start + (25 - start) * len(loaded) / len(frames),
+                                f"깊이·영상 로드 {len(loaded)}/{len(frames)}")
 
     K_list = [item[0] for item in loaded]
     verified_mm = [item[1] for item in loaded]

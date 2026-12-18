@@ -25,6 +25,8 @@ def session_names(cfg):
         raise ValueError("multi_session.sessions에 중복된 촬영이 있습니다.")
     if not isinstance(options.get("reuse_existing", True), bool):
         raise ValueError("multi_session.reuse_existing은 true 또는 false여야 합니다.")
+    if not isinstance(options.get("reuse_mesh", True), bool):
+        raise ValueError("multi_session.reuse_mesh는 true 또는 false여야 합니다.")
     if not isinstance(options.get("remove_disconnected", False), bool):
         raise ValueError("multi_session.remove_disconnected는 true 또는 false여야 합니다.")
     return names

@@ -125,7 +125,7 @@ def raster(w,i,shape,K):
     return cv2.cvtColor(cv2.remap(image,mx,my,cv2.INTER_LINEAR),cv2.COLOR_BGR2RGB),mask
 
 
-def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max_depth_m=8.5, progress=None):
+def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max_depth_m=8.5, progress=None, load_photo=raster):
     import open3d as o3d
     o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     integration = o3d.pipelines.integration
@@ -146,7 +146,7 @@ def integrate(poses, frames, scale, depths_mm=None, K_list=None, voxel=.035, max
                 if not np.allclose(source["pose"],w.P[np.searchsorted(w.ids,i)]):
                     raise ValueError("Depth map and registered camera differ")
             z = (z * scale[k]).astype(np.float32)
-        image,mask = raster(w,i,z.shape,K)
+        image,mask = load_photo(w,i,z.shape,K)
         z[~mask] = 0.
         z[z > max_depth_m] = 0.
         return z, K, image
@@ -357,7 +357,7 @@ def texture_views(poses, frames, limit=240):
     return views
 
 
-def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, options, depths_mm=None, K_list=None, progress=None):
+def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, options, depths_mm=None, K_list=None, progress=None, load_photo=raster, signature=None):
     import open3d as o3d
     o3d.utility.set_verbosity_level(o3d.utility.VerbosityLevel.Error)
     from mesh.texture import save_textured_mesh
@@ -381,7 +381,7 @@ def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, optio
             progress.update(77.0, "표면 보완", force=True)
         from mesh.surface_completion import complete_surface
         geometry["surface_completion"] = complete_surface(
-            mesh, completion, poses, frames, scale, eval_views, raster,
+            mesh, completion, poses, frames, scale, eval_views, load_photo,
             depths_mm=depths_mm, K_list=K_list,
         )
         if "connectivity" in geometry:
@@ -410,7 +410,7 @@ def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, optio
     target = walks[0]
     def load(k):
         walk,i = frames[k]
-        return raster(walk,i,target.shape,target.K)
+        return load_photo(walk,i,target.shape,target.K)
     views = eval_views
     chosen_set = set(views)
     rest = [k for k in range(len(frames)) if k not in chosen_set]
@@ -427,12 +427,36 @@ def finish_merge(walks, dest, poses, frames, scale, mesh, cloud, geometry, optio
                   alignment=json.loads((dest/"alignment.json").read_text(encoding="utf-8")),
                   geometry=geometry,
                   texture_views={k:[frames[k][0].name,int(frames[k][1])] for k in views})
+    report["mesh_signature"] = signature
+    report["file_sizes"] = {name: (dest/name).stat().st_size
+                            for name in ("surface.ply", "surface_points.ply", "surface_textured.glb")}
     (dest/"result.json").write_text(json.dumps(report,indent=2),encoding="utf-8")
     if progress is not None:
         tex_pct = 100.0 * textured_faces / max(total_faces, 1)
         progress.done(f"삼각형 {len(mesh.triangles):,}면 | 텍스처 {tex_pct:.1f}% -> {dest}")
     else:
         print(f"[Complete] {dest}",flush=True)
+
+
+def mesh_signature(walks, options):
+    """Fingerprint the inputs used by meshing, including individual depth files."""
+    import hashlib
+    from pathlib import Path
+    digest = hashlib.sha256()
+    root = Path(__file__).resolve().parent
+    for path in [Path(__file__), root / "camera_registration/multisession.py",
+                 root / "pointcloud/metric_scene.py", *sorted((root / "mesh").glob("*.py"))]:
+        digest.update(path.read_bytes())
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    for w in walks:
+        digest.update(w.name.encode())
+        digest.update((w.output / "pointcloud/depth_cache/manifest.json").read_bytes())
+        for i in w.ids:
+            for p in (w.depths / f"{i:06d}.npz", w.depths / f"{i:06d}_normal.npy",
+                      w.verified / f"{i:06d}.npy", w.seg / "frames" / w.frames[i]["file"]):
+                stat = p.stat()
+                digest.update(f"{stat.st_size},{stat.st_mtime_ns}|".encode())
+    return digest.hexdigest()
 
 
 def main():
@@ -455,6 +479,22 @@ def main():
             "surface_completion": {"enabled": True, "grid_m": 0.035, "max_span_m": 2.6},
             **cfg.get("multi_session", {}),
         }
+    signature = mesh_signature(walks, options)
+    if options.get("reuse_existing", True) and options.get("reuse_mesh", True):
+        for marker in sorted(dest.parent.glob("*/result.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True):
+            try:
+                record = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if record.get("alignment", {}).get("sessions") != [w.name for w in walks]:
+                continue
+            files = [marker.parent / f for f in ("surface.ply", "surface_points.ply", "surface_textured.glb")]
+            if (record.get("status") == "complete" and record.get("mesh_signature") == signature
+                    and all(p.is_file() and p.stat().st_size == record.get("file_sizes", {}).get(p.name)
+                            for p in files)):
+                prog.done(f"동일한 메시·점군 재사용 -> {marker.parent}")
+                return
+            break
     dest.mkdir(parents=True)
     if len(walks) >= 2:
         prog.update(0.0, f"세션 {len(walks)}개 정합 -> {dest.name}", force=True)
@@ -463,15 +503,29 @@ def main():
     else:
         prog.update(5.0, f"단일 세션 {walks[0].name} -> {dest.name}", force=True)
         poses, frames, scale = single_cameras(walks[0], dest)
-    depths_mm, K_list, recovery_stats = prepare_merged_depths(poses, frames, scale, raster=raster, progress=prog)
+    # Reuse rectified views from depth recovery in TSDF and texture mapping.
+    # Bound memory even for long drives. Camera maps are shared and read-only.
+    from functools import lru_cache
+    max_pixels = max(w.shape[0] * w.shape[1] for w in walks)
+    capacity = min(len(frames), (2048 * 1024**2) // (3 * max_pixels))
+
+    @lru_cache(maxsize=capacity)
+    def photo(w, i, shape, intrinsics):
+        return raster(w, i, shape, np.frombuffer(intrinsics, dtype=np.float64).reshape(3, 3))
+
+    def load_photo(w, i, shape, K):
+        return photo(w, i, tuple(shape), np.asarray(K, dtype=np.float64).tobytes())
+
+    depths_mm, K_list, recovery_stats = prepare_merged_depths(
+        poses, frames, scale, raster=load_photo, progress=prog)
     voxel = 0.028 if depths_mm and max(depths_mm[0].shape) >= 960 else 0.035
     mesh, cloud, geometry = integrate(
-        poses, frames, scale, depths_mm=depths_mm, K_list=K_list, voxel=voxel, progress=prog
+        poses, frames, scale, depths_mm=depths_mm, K_list=K_list, voxel=voxel, progress=prog, load_photo=load_photo
     )
     geometry["depth_recovery"] = recovery_stats
     finish_merge(
         walks, dest, poses, frames, scale, mesh, cloud, geometry, options,
-        depths_mm=depths_mm, K_list=K_list, progress=prog,
+        depths_mm=depths_mm, K_list=K_list, progress=prog, load_photo=load_photo, signature=signature,
     )
 
 

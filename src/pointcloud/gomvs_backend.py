@@ -1,5 +1,6 @@
 """GoMVS depth + Omnidata normal inference and metric multi-view cache builder."""
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import gc
 import os
 from pathlib import Path
@@ -174,9 +175,9 @@ def registered_views(graph, K, shape, load, size):
     return images, masks, intrinsics, originals
 
 
-def infer_view(net, rgb, proj, normal, lo, hi, mask, size):
-    values = torch.linspace(lo, hi, 192, device=rgb.device)[None]
-    out = net(rgb, proj, values, normal)
+def infer_view(net, rgb, proj, normal, lo, hi, mask, size, features=None):
+    values = torch.linspace(lo, hi, 192, device=normal.device)[None]
+    out = net(rgb, proj, values, normal, features=features)
     target_hw = (size[1], size[0])
     conf_stages = []
     for s in (1, 2, 3):
@@ -199,7 +200,7 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     if gomvs_root not in sys.path:
         sys.path.insert(0, gomvs_root)
     from models.GoMVSNet import GoMVS
-    from metric_scene import capture_bounds, fuse_capture
+    from pointcloud.metric_scene import capture_bounds, fuse_capture
 
     prog = StageProgress("pointcloud")
     prog.update(0.0, f"영상 {len(graph)}장 준비", force=True)
@@ -221,13 +222,15 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     net.load_state_dict(torch.load(WEIGHTS / "gomvs_tnt.ckpt", map_location="cpu", weights_only=True)["model"])
     net.eval().to(device)
 
-    # Cache resized RGB tensors once (fp16 on GPU) only for <=800px captures; stream larger resolutions.
+    # Neighboring depth jobs share source frames. Reuse exact FP32 features
+    # within this run only, with space reserved for the stereo cost volumes.
     free_bytes, _ = torch.cuda.mem_get_info(device)
-    est_bytes = len(images) * 3 * size[0] * size[1] * 2
-    if max(size) <= 800 and free_bytes > est_bytes + 4_000_000_000:
-        img_tensors = {j: tensor_image(im, device).half() for j, im in images.items()}
-    else:
-        img_tensors = None
+    feature_bytes = size[0] * size[1] * (8 + 16 // 4 + 32 // 16) * 4
+    capacity = min(16, max(0, free_bytes - 6_000_000_000) // feature_bytes)
+
+    @lru_cache(maxsize=capacity)
+    def features_for(j):
+        return net.feature(tensor_image(images[j], device).contiguous()[None])
 
     def save_depth(i, z, scores, in_range):
         conf = scores.prod(axis=0)
@@ -254,14 +257,11 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
         for index, (i, sources) in enumerate(graph.items(), 1):
             ids = [i, *sources]
             lo, hi = capture_bounds(objects[i], poses[i], supported, opts["scene_depth_limit_m"])
-            if img_tensors is not None:
-                rgb = torch.stack([img_tensors[j].to(device, dtype=torch.float32) for j in ids])[None]
-            else:
-                rgb = torch.stack([tensor_image(images[j], device) for j in ids])[None]
+            features = [features_for(j) for j in ids]
             normal = torch.from_numpy(normals_mem[i]).to(device, dtype=torch.float32)[None]
             proj = projections(ids, poses, intrinsics, device)
-            z_i, scores_i, range_i = infer_view(net, rgb, proj, normal, lo, hi, masks[i], size)
-            del rgb, normal, proj
+            z_i, scores_i, range_i = infer_view(net, None, proj, normal, lo, hi, masks[i], size, features)
+            del features, normal, proj
             pending.append(save_pool.submit(save_depth, i, z_i, scores_i, range_i))
             if len(pending) >= 8:
                 fi, d, photo, fs = pending.pop(0).result()
@@ -271,7 +271,8 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
             fi, d, photo, fs = fut.result()
             depths[fi], reference_masks[fi], final_stage[fi] = d, photo, fs
 
-    del net, img_tensors
+    features_for.cache_clear()
+    del net, features_for
     torch.cuda.empty_cache()
 
     cloud = fuse_capture(
@@ -285,10 +286,10 @@ def _reconstruct(graph, objects, poses, K, shape, load, opts, cache):
 
 def fuse_cached(graph, poses, K, shape, load, opts, source, cache, objects):
     """Reuse cached GoMVS depths and Omnidata normals and re-run metric fusion."""
-    from metric_scene import fuse_capture
+    from pointcloud.metric_scene import fuse_capture
 
-    prog = StageProgress("pointcloud")
-    prog.update(5.0, f"캐시 재사용 ({source.name}, {len(graph)}시점)", force=True)
+    prog = StageProgress("pointcloud", cached_depth=True)
+    prog.update(0.0, f"캐시 재사용 ({source.name}, {len(graph)}시점)", force=True)
 
     with np.load(source / f"{next(iter(graph)):06d}.npz") as first:
         size = first["depth"].shape[::-1]
@@ -326,7 +327,7 @@ def reconstruct(graph, objects, poses, K, shape, load, opts, cache):
     # Use the same camera raster for every depth map in a run, including
     # after a memory retry. Geometric tolerances and view count stay fixed.
     requested = opts["max_image_size"]
-    sizes = [requested, *(s for s in (448, 384, 320) if s < requested)]
+    sizes = [requested, *(s for s in (1024, 896, 768, 640, 512, 448, 384, 320) if s < requested)]
     for side in sizes:
         try:
             return _reconstruct(

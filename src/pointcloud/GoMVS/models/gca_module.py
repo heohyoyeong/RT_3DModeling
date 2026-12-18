@@ -2,6 +2,44 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+def _sample_cost(x, dp, normal, intri, kernel, stride):
+    """Sample in (neighbor, depth) order, ready for the 3D convolution."""
+    b, c, d, height, width = x.shape
+    h, w = height // stride, width // stride
+    n = kernel ** 2
+    pad = kernel // 2
+
+    def neighbors(t):
+        padded = F.pad(t, [pad] * 4, mode="replicate")
+        return F.unfold(padded, kernel, stride=stride).view(b, t.size(1), n, h, w)
+
+    y, x_pixel = torch.meshgrid(torch.arange(height, device=x.device, dtype=torch.float32),
+                                torch.arange(width, device=x.device, dtype=torch.float32), indexing="ij")
+    xy = torch.stack((x_pixel, y)).expand(b, -1, -1, -1)
+    origin = intri[:, :2, 2, None, None]
+    focal = intri[:, (0, 1), (0, 1), None, None]
+    u, v = neighbors((xy - origin) / focal).unbind(1)
+    nx, ny, nz = neighbors(normal).unbind(1)
+    mid = slice(n // 2, n // 2 + 1)
+    numerator = nx * u[:, mid] + ny * v[:, mid] + nz
+    denom = nx * u + ny * v + nz
+    denom = torch.where(denom.abs() < 1e-8, denom.sign() * 1e-8, denom)
+    weights = torch.nan_to_num(numerator / denom, nan=1., posinf=1., neginf=1.)
+
+    # All depths use the same two neighboring samples to compute the interval.
+    base, next_depth = neighbors(dp[:, :2]).unbind(1)
+    center = dp[:, :, ::stride, ::stride]
+    z = (weights.unsqueeze(2) * center.unsqueeze(1) - base.unsqueeze(2)) / (next_depth - base).unsqueeze(2)
+    z = z / ((d - 1) / 2) - 1
+    px, py = neighbors(xy).unbind(1)
+    px = px / ((width - 1) / 2) - 1
+    py = py / ((height - 1) / 2) - 1
+    grid = torch.stack((px.unsqueeze(2).expand_as(z), py.unsqueeze(2).expand_as(z), z), dim=-1)
+    sampled = F.grid_sample(x, grid.view(b, n * d, h, w, 3), mode="bilinear",
+                            padding_mode="zeros", align_corners=True)
+    return sampled.view(b, c * n, d, h, w)
+
+
 class GoConv3D(nn.Module):
     def __init__(self,
                  in_channels,
@@ -29,83 +67,8 @@ class GoConv3D(nn.Module):
         else:
             self.bn = None
 
-    def get_gcacost(self, x_ori, dp, normal, intri):
-
-        kernel_size = self.kernel_size
-        stride = self.stride
-        b, c, d, h, w = x_ori.shape
-       
-        h = h // stride
-        w = w // stride
-
-        pad = (kernel_size - 1) // 2
-
-
-        dp_unfold = F.pad(dp, pad=[pad, pad, pad, pad], mode='replicate')
-        dp_unfold = F.unfold(dp_unfold, [kernel_size, kernel_size], padding=0, stride=stride)
-        dp_unfold = dp_unfold.view(b, d, kernel_size ** 2, h, w).squeeze(1)  # b d k2 h w
-
-        normal_p_unfold = F.pad(normal, pad=[pad, pad, pad, pad], mode='replicate')
-        normal_p_unfold = F.unfold(normal_p_unfold, [kernel_size, kernel_size], padding=0, stride=stride)
-        normal_p_unfold = normal_p_unfold.view(b, 3, kernel_size ** 2, h, w).squeeze(1)
-
-        nx, ny, nz = normal_p_unfold[:, 0, ...], normal_p_unfold[:, 1, ...], normal_p_unfold[:, 2, ...]
-        fx, fy, cx, cy = intri[:, 0, 0], intri[:, 1, 1], intri[:, 0, 2], intri[:, 1, 2]  # B,
-        h_ori = h * stride
-        w_ori = w * stride
-        y, x = torch.meshgrid([torch.arange(0, h_ori, dtype=torch.float32, device=normal.device),
-                               torch.arange(0, w_ori, dtype=torch.float32, device=normal.device)])
-        y, x = y.contiguous(), x.contiguous()
-        y, x = y.view(h_ori * w_ori), x.view(h_ori * w_ori)
-        xy = torch.stack((x, y))  # [2, H*W]
-        xy = xy.unsqueeze(0).repeat(b, 1, 1)  # b 2 h*w
-
-        posx = (xy[:, 0, :] - cx) / fx  # b h*w
-        posy = (xy[:, 1, :] - cy) / fy
-        pos = torch.stack([posx, posy], dim=1).reshape(b, 2, h_ori, w_ori)
-        pos_p = F.pad(pos, pad=[pad, pad, pad, pad], mode='replicate')
-        pos_unfold = F.unfold(pos_p, [kernel_size, kernel_size], padding=0, stride=stride)
-        pos_unfold = pos_unfold.view(b, 2, kernel_size * kernel_size, h, w)
-        pos_u, pos_v = pos_unfold[:, 0, ...], pos_unfold[:, 1, ...]
-
-        # pos - center
-        pos_u_center = pos_unfold[:, 0, (kernel_size * kernel_size) // 2, :, :].unsqueeze(1)
-        pos_v_center = pos_unfold[:, 1, (kernel_size * kernel_size) // 2, :, :].unsqueeze(1)
-
-        ddw_num = nx * pos_u_center + ny * pos_v_center + nz  # b k*k h w
-        ddw_denom = nx * pos_u + ny * pos_v + nz  # b k*k h w
-        ddw_denom[torch.abs(ddw_denom) < 1e-8] = torch.sign(ddw_denom[torch.abs(ddw_denom) < 1e-8]) * 1e-8
-
-        ddw_weights = ddw_num / ddw_denom  # (B, ps*ps, H, W)
-        ddw_weights[ddw_weights != ddw_weights] = 1.0  # nan
-        ddw_weights[torch.abs(ddw_weights) == float("Inf")] = 1.0  # inf  #b k2 h w
-
-        dp_prog = ddw_weights.unsqueeze(1) * dp_unfold[:, :, (kernel_size * kernel_size) // 2, :, :].unsqueeze(
-            2)  # b d k2 h w
-        interval_unfold = dp_unfold[:, 1] - dp_unfold[:, 0] # b k2 h w
-
-        # b d k2 h w  - b 1 k2 h w  / B  1 K*K H W = b d k*k h w
-        indices = (dp_prog - dp_unfold[:, 0].unsqueeze(1)) / interval_unfold.unsqueeze(1)  # b d k2 h w
-        #indices = indices / ((d - 1) / 2) - 1 # b d k2 h w
-        indices = indices.reshape(b, d * kernel_size * kernel_size, h, w).unsqueeze(-1)
-
-        xy_n = xy.reshape(1, 2, h_ori, w_ori)# b 2 h w .permute(0, 2, 1).reshape(0, h_ori, w_ori, 2).unsqueeze(1)  # b 1 h w 2
-
-        xy_p = F.pad(xy_n, pad=[pad, pad, pad, pad], mode='replicate')
-        xy_p = F.unfold(xy_p, [kernel_size, kernel_size], padding=0, stride=stride)  # (B, ps*ps, H*W)
-        xy_p = xy_p.reshape(b, 2, kernel_size**2, h, w).unsqueeze(1).repeat(1, d, 1, 1, 1, 1)  # b d 2 k2 h w
-        xy_p = xy_p.permute(0, 1, 3, 4, 5, 2).reshape(b, d * kernel_size * kernel_size, h, w, 2)
-
-        indices = (torch.cat([xy_p,indices], dim=-1))
-        indices[:, :, :, :, 2] = indices[:, :, :, :, 2] / ((d - 1) / 2) - 1
-        indices[:, :, :, :, 0] = indices[:, :, :, :, 0] / ((w_ori - 1) / 2) - 1
-        indices[:, :, :, :, 1] = indices[:, :, :, :, 1] / ((h_ori - 1) / 2) - 1
-        ans = F.grid_sample(x_ori, grid=indices, padding_mode='zeros', mode='bilinear', align_corners=True)
-        ans = ans.reshape(b, c, d, kernel_size*kernel_size,h,w).permute(0,1,3,2,4,5)
-        return ans.reshape(b, c * kernel_size * kernel_size, d, h, w)
-
     def forward(self, x, dp, normal, intri):
-        x = self.get_gcacost(x, dp, normal, intri)  # b c*k*k, d h w
+        x = _sample_cost(x, dp, normal, intri, self.kernel_size, self.stride)
         x = self.conv3d(x)  # b c,d h w
         if self.bn is not None:
             x = F.relu(self.bn(x), inplace=True)
@@ -140,88 +103,10 @@ class GoUpConv3D(nn.Module):
         else:
             self.bn = None
 
-    def get_pecost(self, x_ori, dp, normal, intri):
-        # intric b 3 3
-        kernel_size = self.kernel_size
-        stride = self.stride
-        b, c, d, h, w = x_ori.shape
-        
-        h = h // stride
-        w = w // stride
-
-        pad = (kernel_size - 1) // 2
-
-        dp_unfold = F.pad(dp, pad=[pad, pad, pad, pad], mode='replicate')
-        dp_unfold = F.unfold(dp_unfold, [kernel_size, kernel_size], padding=0, stride=stride)
-        dp_unfold = dp_unfold.view(b, d, kernel_size ** 2, h, w).squeeze(1)  # b d k2 h w
-
-        normal_p_unfold = F.pad(normal, pad=[pad, pad, pad, pad], mode='replicate')
-        normal_p_unfold = F.unfold(normal_p_unfold, [kernel_size, kernel_size], padding=0, stride=stride)
-        normal_p_unfold = normal_p_unfold.view(b, 3, kernel_size ** 2, h, w).squeeze(1)
-
-        nx, ny, nz = normal_p_unfold[:, 0, ...], normal_p_unfold[:, 1, ...], normal_p_unfold[:, 2, ...]
-        # (B, 3, ps*ps, H, W)
-        fx, fy, cx, cy = intri[:, 0, 0], intri[:, 1, 1], intri[:, 0, 2], intri[:, 1, 2]  # B,
-        h_ori = h * stride
-        w_ori = w * stride
-        y, x = torch.meshgrid([torch.arange(0, h_ori, dtype=torch.float32, device=normal.device),
-                               torch.arange(0, w_ori, dtype=torch.float32, device=normal.device)])
-        y, x = y.contiguous(), x.contiguous()
-        y, x = y.view(h_ori * w_ori), x.view(h_ori * w_ori)
-        xy = torch.stack((x, y))  # [2, H*W]
-        xy = xy.unsqueeze(0).repeat(b, 1, 1)  # b 2 h*w
-
-        posx = (xy[:, 0, :] - cx) / fx  # b h*w
-        posy = (xy[:, 1, :] - cy) / fy
-        pos = torch.stack([posx, posy], dim=1).reshape(b, 2, h_ori, w_ori)
-        # print('pos,',pos)
-        pos_p = F.pad(pos, pad=[pad, pad, pad, pad], mode='replicate')
-        pos_unfold = F.unfold(pos_p, [kernel_size, kernel_size], padding=0, stride=stride)
-        # print('pos_unfold,',pos_unfold)
-        pos_unfold = pos_unfold.view(b, 2, kernel_size * kernel_size, h, w)
-
-        pos_u, pos_v = pos_unfold[:, 0, ...], pos_unfold[:, 1, ...]
-
-        # pos - center
-        pos_u_center = pos_unfold[:, 0, (kernel_size * kernel_size) // 2, :, :].unsqueeze(1)
-        pos_v_center = pos_unfold[:, 1, (kernel_size * kernel_size) // 2, :, :].unsqueeze(1)
-
-        ddw_num = nx * pos_u_center + ny * pos_v_center + nz  # b k*k h w
-        ddw_denom = nx * pos_u + ny * pos_v + nz  # b k*k h w
-        ddw_denom[torch.abs(ddw_denom) < 1e-8] = torch.sign(ddw_denom[torch.abs(ddw_denom) < 1e-8]) * 1e-8
-
-        ddw_weights = ddw_num / ddw_denom  # (B, ps*ps, H, W)
-        ddw_weights[ddw_weights != ddw_weights] = 1.0  # nan
-        ddw_weights[torch.abs(ddw_weights) == float("Inf")] = 1.0  # inf  #b k2 h w
-
-        dp_prog = ddw_weights.unsqueeze(1) * dp_unfold[:, :, (kernel_size * kernel_size) // 2, :, :].unsqueeze(
-            2)  # b d k2 h w
-        interval_unfold = dp_unfold[:, 1] - dp_unfold[:, 0]  # b k2 h w
-
-
-        indices = (dp_prog - dp_unfold[:, 0].unsqueeze(1)) / interval_unfold.unsqueeze(1)  # b d k2 h w
-        indices = indices.reshape(b, d * kernel_size * kernel_size, h, w).unsqueeze(-1)
-
-        xy_n = xy.reshape(1, 2, h_ori,
-                          w_ori) 
-
-        xy_p = F.pad(xy_n, pad=[pad, pad, pad, pad], mode='replicate')
-        xy_p = F.unfold(xy_p, [kernel_size, kernel_size], padding=0, stride=stride)  # (B, ps*ps, H*W)
-        xy_p = xy_p.reshape(b, 2, kernel_size ** 2, h, w).unsqueeze(1).repeat(1, d, 1, 1, 1, 1)  # b d 2 k2 h w
-        xy_p = xy_p.permute(0, 1, 3, 4, 5, 2).reshape(b, d * kernel_size * kernel_size, h, w, 2)
-
-        indices = (torch.cat([xy_p, indices], dim=-1))
-        indices[:, :, :, :, 2] = indices[:, :, :, :, 2] / ((d - 1) / 2) - 1
-        indices[:, :, :, :, 0] = indices[:, :, :, :, 0] / ((w_ori - 1) / 2) - 1
-        indices[:, :, :, :, 1] = indices[:, :, :, :, 1] / ((h_ori - 1) / 2) - 1  # b d*k2 h w 3
-        ans = F.grid_sample(x_ori, grid=indices, padding_mode='zeros', mode='bilinear', align_corners=True)
-        ans = ans.reshape(b, c, d, kernel_size * kernel_size, h, w).permute(0, 1, 3, 2, 4, 5)
-        return ans.reshape(b, c * kernel_size * kernel_size, d, h, w)
-
     def forward(self, x, pd, normal, intri):
 
         b, c, d, h, w = x.shape
-        x = self.get_pecost(x, pd, normal, intri)  # b c*k*k d h w
+        x = _sample_cost(x, pd, normal, intri, self.kernel_size, self.stride)
         x = self.conv3d(x)  # b c,d h w
         x = x.reshape(b, self.out_channels, 2, 2, d, h, w)
         x = x.permute(0, 1, 4, 5, 2, 6, 3).reshape(b, self.out_channels, d, h * 2,w * 2)

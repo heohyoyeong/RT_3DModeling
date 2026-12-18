@@ -257,7 +257,17 @@ def register(frames, opts, capture=None, cache=None, progress=None):
         if capture and saved:
             models = {d.name: pc.Reconstruction(d) for d in saved}
         else:
-            models = pc.incremental_mapping(db, str(images), str(sparse), options=options)
+            mapped = 0
+
+            def on_image():
+                nonlocal mapped
+                mapped += 1
+                if progress is not None:
+                    fraction = min(.99, mapped / len(anchors))
+                    progress.update(38 + 34 * fraction, f"SfM 등록 {mapped}/{len(anchors)}")
+
+            models = pc.incremental_mapping(db, str(images), str(sparse), options=options,
+                                            next_image_callback=on_image)
         if not models:
             raise RuntimeError("키프레임 정합 실패")
         model = max(models.values(), key=lambda m: m.num_reg_images())
@@ -293,9 +303,21 @@ def register(frames, opts, capture=None, cache=None, progress=None):
     dist = np.array([cam.params[3], 0., 0., 0.])
     fixed = sorted(poses)
 
-    def extend_range(anchor, targets, direct=False):
+    # Forward and backward sweeps use the same pixels. Keep at most one
+    # normal keyframe interval per worker, even across long tracking gaps.
+    def extend_range(anchor, targets, direct=False, gray=None):
+        if gray is None:
+            gray = {}
         uv, xyz = tracks[anchor]
-        prev = cv2.cvtColor(read_resized(anchor), cv2.COLOR_BGR2GRAY)
+        def read_gray(i):
+            if i in gray:
+                return gray[i]
+            frame = cv2.cvtColor(read_resized(i), cv2.COLOR_BGR2GRAY)
+            if len(gray) < step + 1:
+                gray[i] = frame
+            return frame
+
+        prev = read_gray(anchor)
         previous = anchor
         out = {}
 
@@ -306,7 +328,7 @@ def register(frames, opts, capture=None, cache=None, progress=None):
             return cv2.calcOpticalFlowPyrLK(a, b, xy, guess, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
 
         for i in targets:
-            curr = cv2.cvtColor(read_resized(i), cv2.COLOR_BGR2GRAY)
+            curr = read_gray(i)
             if len(uv) < 12:
                 break
             nxt, ok, _ = flow(prev, curr, uv, previous, i)
@@ -330,9 +352,13 @@ def register(frames, opts, capture=None, cache=None, progress=None):
         return out
 
     def extend_anchor(j):
-        i = fixed[j]
-        fwd = extend_range(i, range(i + 1, fixed[j + 1] if j + 1 < len(fixed) else len(frames)))
-        bwd = extend_range(i, range(i - 1, fixed[j - 1] if j else -1, -1))
+        left = fixed[j]
+        right = fixed[j + 1] if j + 1 < len(fixed) else len(frames)
+        gray = {}
+        fwd = extend_range(left, range(left + 1, right), gray=gray)
+        bwd = extend_range(right, range(right - 1, left, -1), gray=gray) if right < len(frames) else {}
+        if j == 0 and left:
+            bwd.update(extend_range(left, range(left - 1, -1, -1)))
         return fwd, bwd
 
     if progress is not None:
@@ -389,6 +415,8 @@ def main():
     data = dict(ids=ids, w2c=np.stack([poses[i] for i in ids]), K=K, distortion=dist,
                 anchors=sorted(objects), image_hw=image(ids[0]).shape[:2], video_key=key,
                 seconds=time.perf_counter() - start)
+    if cache is not None:
+        data["sfm_key"] = cache.name
     for i, points in objects.items():
         data[f"ids_{i}"] = np.asarray(list(points), np.int64)
         data[f"points_{i}"] = np.asarray(list(points.values()), np.float64).reshape(-1, 3)
